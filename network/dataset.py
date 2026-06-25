@@ -32,12 +32,7 @@ from scipy.spatial import cKDTree
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from coords import cartesian_to_spherical
-
-
-# Maximum angular distance (degrees) from a real radar return
-# within which we trust the network's predictions.
-# Cells farther than this are discarded at inference time.
-MAX_INTERP_DIST = 3.0
+from config import RADAR_FRAME, MAX_INTERP_DIST, AZ_STEP, EL_STEP, AUG_NOISE_STD
 
 
 # =============================================================================
@@ -116,8 +111,8 @@ class DepthImageDataset(Dataset):
 
     def __init__(self, processed_dir: str,
                  data_dir: str,
-                 az_step: float = 1.0,
-                 el_step: float = 1.0,
+                 az_step: float = AZ_STEP,
+                 el_step: float = EL_STEP,
                  augment: bool  = False,
                  max_interp_dist: float = MAX_INTERP_DIST):
         self.processed_dir   = Path(processed_dir)
@@ -134,9 +129,9 @@ class DepthImageDataset(Dataset):
         # ── Get camera pose for frame 00750 ───────────────────────────────────
         imgs        = _read_images_bin(str(self.data_dir / "images.bin"))
         imgs_by_num = {_frame_stem(k): v for k, v in imgs.items()}
-        if "00750" not in imgs_by_num:
-            raise KeyError("Frame 00750 not found in images.bin")
-        im = imgs_by_num["00750"]
+        if RADAR_FRAME not in imgs_by_num:
+            raise KeyError(f"Frame {RADAR_FRAME} not found in images.bin")
+        im = imgs_by_num[RADAR_FRAME]
         self.cam_R = im["R"]
         self.cam_t = im["t"]
         self.scale = scale
@@ -226,11 +221,11 @@ class DepthImageDataset(Dataset):
         mask  = self.mask_image.copy()
 
         if self.augment:
-            noise = np.random.normal(0, 0.005, depth.shape).astype(np.float32)
+            noise = np.random.normal(0, AUG_NOISE_STD, depth.shape).astype(np.float32)
             depth = depth + noise * mask
 
         inp    = np.stack([depth, mask], axis=0)
-        target = depth[np.newaxis]
+        target = self.depth_norm[np.newaxis]   # always clean: noise is input-only
         mask_t = mask[np.newaxis]
 
         return (torch.from_numpy(inp),

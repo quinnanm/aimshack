@@ -5,7 +5,7 @@ Network architectures for depth image completion.
 
 All models share the same interface:
     input  : (B, 2, H, W) — [normalised_depth, mask]
-    output : (B, 1, H, W) — predicted normalised depth for ALL cells
+    output : (B, 1, H, W) — predicted normalised depth in (0, 1) for ALL cells
 
 To try a different architecture, change the MODEL_NAME in train.py.
 Add new architectures here following the same input/output contract.
@@ -103,7 +103,7 @@ class SimpleCNN(nn.Module):
             ConvBnRelu(64,  32),
             ConvBnRelu(32,  32),
             nn.Conv2d(32, 1, kernel_size=1),
-            nn.Softplus(),   # ensures depth > 0
+            nn.Sigmoid(),   # constrains output to (0, 1) matching normalised target
         )
 
     def forward(self, x):
@@ -135,7 +135,7 @@ class UNetSmall(nn.Module):
         self.up1    = UpBlock(64,  32,  32)
         self.head   = nn.Sequential(
             nn.Conv2d(32, 1, kernel_size=1),
-            nn.Softplus(),
+            nn.Sigmoid(),
         )
 
     def forward(self, x):
@@ -177,7 +177,7 @@ class UNetDeep(nn.Module):
         self.up1    = UpBlock(128,  64,  64)
         self.head   = nn.Sequential(
             nn.Conv2d(64, 1, kernel_size=1),
-            nn.Softplus(),
+            nn.Sigmoid(),
         )
 
     def forward(self, x):

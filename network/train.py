@@ -42,6 +42,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from coords import spherical_to_cartesian, radar_to_colmap
 from export import export_colmap_model
+from config import (DEFAULT_MODEL, DEFAULT_EPOCHS, DEFAULT_LR, DEFAULT_LAMBDA_SMOOTH,
+                    DEFAULT_PRINT_EVERY, DEFAULT_SAVE_EVERY, AZ_STEP, EL_STEP)
 from network.dataset  import DepthImageDataset
 from network.models   import get_model
 from network.evaluate import evaluate_prediction
@@ -139,8 +141,12 @@ def train(args):
         el_step       = args.el_step,
         augment       = True,
     )
-    inp_t, target_t, mask_t = dataset[0]
-    inp_t    = inp_t.unsqueeze(0).to(device)
+    # Clean input for inference — built directly from the raw arrays so no noise is applied.
+    # The training loop draws a fresh augmented input each epoch via dataset[0].
+    inp_clean = torch.from_numpy(
+        np.stack([dataset.depth_norm, dataset.mask_image], axis=0).astype(np.float32)
+    ).unsqueeze(0).to(device)
+    _, target_t, mask_t = dataset[0]   # target is always clean (see dataset.py)
     target_t = target_t.unsqueeze(0).to(device)
     mask_t   = mask_t.unsqueeze(0).to(device)
 
@@ -177,7 +183,7 @@ def train(args):
     # ── Inference only ─────────────────────────────────────────────────────
     if args.inference_only:
         print("Inference only — skipping training")
-        run_inference(model, dataset, inp_t,
+        run_inference(model, dataset, inp_clean,
                       args.processed_dir, args.data_dir,
                       args.out_dir, args.model)
         return
@@ -227,7 +233,7 @@ def train(args):
 
     # Reload best weights before inference
     model.load_state_dict(torch.load(best_ckpt, map_location=device))
-    run_inference(model, dataset, inp_t,
+    run_inference(model, dataset, inp_clean,
                   args.processed_dir, args.data_dir,
                   args.out_dir, args.model)
 
@@ -246,20 +252,20 @@ def main():
                         help="Raw data directory (cameras.bin, images.bin)")
     parser.add_argument("--out_dir",       default="../processed",
                         help="Where to save generated clouds and checkpoints")
-    parser.add_argument("--model",         default="unet_small",
+    parser.add_argument("--model",         default=DEFAULT_MODEL,
                         choices=["simple_cnn", "unet_small", "unet_deep"],
-                        help="Network architecture (default: unet_small)")
+                        help=f"Network architecture (default: {DEFAULT_MODEL})")
     parser.add_argument("--resume",        default=None,
                         help="Checkpoint .pt to load (for resume or inference)")
     parser.add_argument("--inference_only", action="store_true",
                         help="Skip training, run inference on saved checkpoint")
-    parser.add_argument("--epochs",        type=int,   default=500)
-    parser.add_argument("--lr",            type=float, default=1e-3)
-    parser.add_argument("--az_step",       type=float, default=1.0)
-    parser.add_argument("--el_step",       type=float, default=1.0)
-    parser.add_argument("--lambda_smooth", type=float, default=0.01)
-    parser.add_argument("--print_every",   type=int,   default=50)
-    parser.add_argument("--save_every",    type=int,   default=100)
+    parser.add_argument("--epochs",        type=int,   default=DEFAULT_EPOCHS)
+    parser.add_argument("--lr",            type=float, default=DEFAULT_LR)
+    parser.add_argument("--az_step",       type=float, default=AZ_STEP)
+    parser.add_argument("--el_step",       type=float, default=EL_STEP)
+    parser.add_argument("--lambda_smooth", type=float, default=DEFAULT_LAMBDA_SMOOTH)
+    parser.add_argument("--print_every",   type=int,   default=DEFAULT_PRINT_EVERY)
+    parser.add_argument("--save_every",    type=int,   default=DEFAULT_SAVE_EVERY)
     args = parser.parse_args()
     train(args)
 

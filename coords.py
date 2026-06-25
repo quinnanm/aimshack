@@ -11,7 +11,7 @@ Covers:
 This module is pure numpy — no I/O, no file reading.
 
 Coordinate conventions (matching the View of Delft / baseline notebook):
-  Azimuth  : degrees, arctan2(-y, x), wrapped to [-90, 90)
+  Azimuth  : degrees, arctan2(-y, x), wrapped to [-180, 180)
   Elevation: degrees, arctan2(z, sqrt(x^2 + y^2))
   Depth    : metres, Euclidean range sqrt(x^2 + y^2 + z^2)
 
@@ -59,7 +59,7 @@ def cartesian_to_spherical(xyz: np.ndarray) -> np.ndarray:
     Returns
     -------
     sph : (N, 3) float
-        col 0 — azimuth   [degrees], wrapped to [-90, 90)
+        col 0 — azimuth   [degrees], wrapped to [-180, 180)
         col 1 — elevation [degrees]
         col 2 — range     [same units as xyz]
     """
@@ -73,8 +73,8 @@ def cartesian_to_spherical(xyz: np.ndarray) -> np.ndarray:
     az_deg = np.degrees(az_rad)
     el_deg = np.degrees(el_rad)
 
-    # Wrap azimuth to [-90, 90)
-    az_deg = np.mod(az_deg + 90, 180) - 90
+    # Wrap azimuth to [-180, 180)
+    az_deg = np.mod(az_deg + 180, 360) - 180
 
     return np.column_stack([az_deg, el_deg, range_])
 
@@ -256,7 +256,8 @@ if __name__ == "__main__":
     rng = np.random.default_rng(0)
 
     # Test 1: Cartesian -> spherical -> Cartesian round-trip
-    pts  = rng.uniform(-10, 10, (100, 3))
+    # Avoid points near origin where atan2 is unstable
+    pts  = rng.uniform(1, 10, (100, 3)) * rng.choice([-1, 1], (100, 3))
     sph  = cartesian_to_spherical(pts)
     pts2 = spherical_to_cartesian(sph)
     err  = np.abs(pts - pts2).max()

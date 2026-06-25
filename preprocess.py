@@ -36,6 +36,7 @@ from pathlib import Path
 
 from export import export_colmap_model
 from coords import radar_to_colmap, compute_scale_from_poses
+from config import RADAR_FRAME
 
 
 # =============================================================================
@@ -43,8 +44,6 @@ from coords import radar_to_colmap, compute_scale_from_poses
 # =============================================================================
 DEFAULT_DATA_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_OUT_DIR  = os.path.join(DEFAULT_DATA_DIR, "processed")
-
-RADAR_FRAME = "00750"
 
 
 # =============================================================================
@@ -54,25 +53,25 @@ RADAR_FRAME = "00750"
 def load_vision_from_zip(zip_path: str):
     """
     Load sparse vision cloud from Sparse_COLMAP_All_images.zip.
-    Returns (xyz: float64 (N,3), rgb: uint8 (N,3), model_dir: str, td)
-    Keep td alive to prevent the TemporaryDirectory from being deleted.
+    Returns (xyz: float64 (N,3), rgb: uint8 (N,3)).
+    The temporary directory is cleaned up once data is loaded into memory.
     """
-    td  = tempfile.TemporaryDirectory()
-    tmp = Path(td.name)
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        zf.extractall(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(tmp)
 
-    model_dir = None
-    for candidate in tmp.rglob("points3D.bin"):
-        md = candidate.parent
-        if (md / "cameras.bin").exists() and (md / "images.bin").exists():
-            model_dir = md
-            break
-    if model_dir is None:
-        raise RuntimeError(f"No valid COLMAP model found inside {zip_path}")
+        model_dir = None
+        for candidate in tmp.rglob("points3D.bin"):
+            md = candidate.parent
+            if (md / "cameras.bin").exists() and (md / "images.bin").exists():
+                model_dir = md
+                break
+        if model_dir is None:
+            raise RuntimeError(f"No valid COLMAP model found inside {zip_path}")
 
-    xyz, rgb = _read_points3D_bin(str(model_dir / "points3D.bin"))
-    return xyz, rgb, str(model_dir), td
+        xyz, rgb = _read_points3D_bin(str(model_dir / "points3D.bin"))
+    return xyz, rgb
 
 
 def _read_points3D_bin(path: str):
@@ -142,7 +141,7 @@ def main(data_dir: str, out_dir: str):
 
     # ── 1. Vision cloud ───────────────────────────────────────────────────────
     print("Loading sparse vision cloud...")
-    vision_xyz, vision_rgb, model_dir, _td = load_vision_from_zip(
+    vision_xyz, vision_rgb = load_vision_from_zip(
         str(data_dir / "Sparse_COLMAP_All_images.zip")
     )
     print(f"  {len(vision_xyz):,} points")
@@ -159,7 +158,7 @@ def main(data_dir: str, out_dir: str):
         raise KeyError(f"Frame {RADAR_FRAME} not registered in COLMAP model")
 
     im       = imgs_by_num[RADAR_FRAME]
-    radar_raw = np.fromfile(str(data_dir / "00750.bin"), dtype=np.float32).reshape(-1, 7)
+    radar_raw = np.fromfile(str(data_dir / f"{RADAR_FRAME}.bin"), dtype=np.float32).reshape(-1, 7)
     radar_xyz = radar_to_colmap(
         radar_xyz = radar_raw[:, :3].astype(np.float64),
         cam_R     = im["R"],

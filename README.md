@@ -50,6 +50,8 @@ organized/
 │   ├── generated_full_xyz.npy     # Merged + generated (N+M+K, 3)
 │   └── submission/sparse/0/       # Network output COLMAP model
 │
+├── config.py                      # Central constants (radar frame, grid resolution,
+│                                  #   training defaults, etc.) — edit here, not in code
 ├── coords.py                      # Coordinate math (Cartesian <-> spherical,
 │                                  #   radar sensor <-> COLMAP world frame)
 ├── preprocess.py                  # Load raw files, align radar, save .npy arrays
@@ -57,6 +59,28 @@ organized/
 ├── visualize.py                   # Interactive 3D point cloud viewer
 └── original_stuff_for_reference/  # Original hackathon notebook + simple script
 ```
+
+---
+
+## Configuration
+
+All tunable constants live in [`config.py`](config.py). Change a value there and it propagates everywhere — no hunting through individual scripts.
+
+| Constant | Default | Description |
+|---|---|---|
+| `RADAR_FRAME` | `"00750"` | Frame number of the radar `.bin` file |
+| `MAX_INTERP_DIST` | `3.0` | Max angular distance (°) from a real radar return within which predictions are accepted |
+| `AZ_STEP` | `1.0` | Azimuth grid resolution (degrees) |
+| `EL_STEP` | `1.0` | Elevation grid resolution (degrees) |
+| `AUG_NOISE_STD` | `0.005` | Std of Gaussian noise added to depth input during training |
+| `RCS_CLUTTER_THRESHOLD` | `-35.0` | dBsm; returns below this are likely clutter (not yet wired in) |
+| `DEFAULT_MODEL` | `"unet_small"` | Network architecture used when `--model` is not specified |
+| `DEFAULT_EPOCHS` | `500` | Default training epochs |
+| `DEFAULT_LR` | `1e-3` | Default learning rate |
+| `DEFAULT_LAMBDA_SMOOTH` | `0.01` | Total-variation smoothness loss weight |
+| `DEFAULT_PRINT_EVERY` | `50` | Print loss every N epochs |
+| `DEFAULT_SAVE_EVERY` | `100` | Save periodic checkpoint every N epochs |
+| `VIZ_MAX_PTS` | `200 000` | Subsample clouds larger than this for Plotly rendering |
 
 ---
 
@@ -90,7 +114,7 @@ Interactive 3D plotly viewer. Accepts any number of named point clouds including
 ### `network/dataset.py`
 Converts the radar cloud to a 2D depth image in spherical space (azimuth × elevation grid, depth as pixel value). Only radar is used in spherical space — the radar sensor frame is the only frame where az/el/depth is physically meaningful. Vision is merged back in COLMAP frame at the end.
 
-At inference, predictions are filtered to only cells within `MAX_INTERP_DIST` degrees of a real radar return, preventing the network from extrapolating into empty angular regions.
+At inference, predictions are filtered to only cells within `MAX_INTERP_DIST` degrees (default `3.0`, set in `config.py`) of a real radar return, preventing the network from extrapolating into empty angular regions.
 
 ### `network/models.py`
 Three architectures, all with the same interface `(B, 2, H, W) → (B, 1, H, W)`:

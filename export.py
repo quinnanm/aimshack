@@ -52,8 +52,10 @@ def write_points3D_bin(path, xyz: np.ndarray, rgb: np.ndarray):
     """
     xyz = np.asarray(xyz, dtype=np.float64)
     rgb = np.asarray(rgb, dtype=np.uint8)
-    assert xyz.shape[0] == rgb.shape[0], "xyz and rgb must have the same number of rows"
-    assert xyz.shape[1] == 3 and rgb.shape[1] == 3, "xyz and rgb must be (N, 3)"
+    if xyz.shape[0] != rgb.shape[0]:
+        raise ValueError(f"xyz ({xyz.shape[0]}) and rgb ({rgb.shape[0]}) row counts differ")
+    if xyz.shape[1] != 3 or rgb.shape[1] != 3:
+        raise ValueError("xyz and rgb must be (N, 3)")
 
     with open(path, "wb") as f:
         f.write(struct.pack("<Q", len(xyz)))

@@ -1,12 +1,17 @@
 """
 train.py
 ========
-Trains a depth image completion network on the merged sparse point cloud.
-Self-supervised: trains on observed depth cells, predicts the full grid.
+Trains a depth image completion network on the sparse radar point cloud.
+Three modes, controlled by --mask_ratio and --vision_mask_ratio:
 
-Both vision and radar clouds are converted to the radar sensor spherical
-frame (az, el, depth) before being used as input — this ensures both
-modalities share a physically meaningful coordinate space.
+  Self-supervised (default): network reconstructs all observed radar depth
+    cells from a Gaussian-noise-corrupted copy of itself.
+  Supervised (--mask_ratio 0.5): randomly hides 50% of radar cells; the
+    network must predict them from the remaining 50%.
+  Multimodal (--vision_mask_ratio): additionally projects the subset of
+    vision points inside the radar's ~120° FOV onto the same az/el grid,
+    giving the network 4 input channels instead of 2. Vision outside that
+    FOV is still merged in COLMAP frame at the output stage.
 
 Usage:
     # Train from scratch
@@ -43,7 +48,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from coords import spherical_to_cartesian, radar_to_colmap
 from export import export_colmap_model
 from config import (DEFAULT_MODEL, DEFAULT_EPOCHS, DEFAULT_LR, DEFAULT_LAMBDA_SMOOTH,
-                    DEFAULT_PRINT_EVERY, DEFAULT_SAVE_EVERY, AZ_STEP, EL_STEP)
+                    DEFAULT_PRINT_EVERY, DEFAULT_SAVE_EVERY, AZ_STEP, EL_STEP,
+                    DEFAULT_MASK_RATIO, DEFAULT_SUPERVISE_KEPT,
+                    LAMBDA_RADAR, LAMBDA_VISION)
 from network.dataset  import DepthImageDataset
 from network.models   import get_model
 from network.evaluate import evaluate_prediction
@@ -134,27 +141,91 @@ def train(args):
     print(f"Device: {device}")
 
     # ── Data ──────────────────────────────────────────────────────────────────
-    dataset = DepthImageDataset(
-        processed_dir = args.processed_dir,
-        data_dir      = args.data_dir,
-        az_step       = args.az_step,
-        el_step       = args.el_step,
-        augment       = True,
-    )
-    # Clean input for inference — built directly from the raw arrays so no noise is applied.
-    # The training loop draws a fresh augmented input each epoch via dataset[0].
-    inp_clean = torch.from_numpy(
-        np.stack([dataset.depth_norm, dataset.mask_image], axis=0).astype(np.float32)
-    ).unsqueeze(0).to(device)
-    _, target_t, mask_t = dataset[0]   # target is always clean (see dataset.py)
-    target_t = target_t.unsqueeze(0).to(device)
-    mask_t   = mask_t.unsqueeze(0).to(device)
+    multimodal = args.vision_mask_ratio is not None
 
-    print(f"Input grid: {dataset.H} x {dataset.W}  "
-          f"({int(mask_t.sum().item()):,} observed cells)")
+    dataset = DepthImageDataset(
+        processed_dir     = args.processed_dir,
+        data_dir          = args.data_dir,
+        az_step           = args.az_step,
+        el_step           = args.el_step,
+        augment           = True,
+        mask_ratio        = args.mask_ratio,
+        supervise_kept    = args.supervise_kept,
+        vision_mask_ratio = args.vision_mask_ratio,
+    )
+
+    n_obs = int(dataset.mask_image.sum())
+    print(f"Input grid: {dataset.H} x {dataset.W}  ({n_obs:,} radar cells observed)")
+    if multimodal:
+        n_v_obs = int(dataset.vision_mask_image.sum())
+        print(f"            {' ' * len(f'{dataset.H} x {dataset.W}')}"
+              f"  ({n_v_obs:,} vision cells in FOV)")
+
+    # target_t: clean depth targets — constant across training, build once
+    # Multimodal: (1, 2, H, W) stacking radar + vision targets
+    # Radar-only : (1, 1, H, W)
+    if multimodal:
+        target_t = torch.from_numpy(
+            np.stack([dataset.depth_norm, dataset.vision_depth_norm], axis=0
+                     )[np.newaxis].astype(np.float32)
+        ).to(device)
+    else:
+        target_t = torch.from_numpy(
+            dataset.depth_norm[np.newaxis, np.newaxis].astype(np.float32)
+        ).to(device)
+
+    # inp_clean: full unmasked input (no held-out, no noise) — used at inference
+    if multimodal:
+        inp_clean = torch.from_numpy(
+            np.stack([dataset.depth_norm, dataset.mask_image,
+                      dataset.vision_depth_norm, dataset.vision_mask_image],
+                     axis=0).astype(np.float32)
+        ).unsqueeze(0).to(device)
+    else:
+        inp_clean = torch.from_numpy(
+            np.stack([dataset.depth_norm, dataset.mask_image], axis=0).astype(np.float32)
+        ).unsqueeze(0).to(device)
+
+    # supervised = any held-out masking is in play (radar or vision)
+    radar_supervised  = args.mask_ratio > 0
+    vision_supervised = multimodal and args.vision_mask_ratio > 0
+    supervised = radar_supervised or vision_supervised
+
+    if not supervised:
+        # Self-supervised: static loss mask covering all observed cells.
+        # Multimodal + not supervised means vision_mask_ratio=0.0 (context only),
+        # so the vision loss channel is zeros — no vision prediction loss.
+        if multimodal:
+            mask_t = torch.from_numpy(
+                np.stack([dataset.mask_image,
+                          np.zeros_like(dataset.vision_mask_image)],
+                         axis=0)[np.newaxis].astype(np.float32)
+            ).to(device)
+        else:
+            mask_t = torch.from_numpy(
+                dataset.mask_image[np.newaxis, np.newaxis].astype(np.float32)
+            ).to(device)
+        val_inp_t = val_mask_t = None
+    else:
+        # Supervised: training mask re-randomised every epoch (acts as augmentation).
+        # Build a fixed validation split once — clean, no augmentation — so
+        # val_mse is a stable, comparable signal for checkpoint selection.
+        mask_t = None
+        dataset.augment = False
+        val_inp_raw, _, val_mask_raw = dataset[0]
+        dataset.augment = True
+        val_inp_t  = val_inp_raw.unsqueeze(0).to(device)
+        val_mask_t = val_mask_raw.unsqueeze(0).to(device)
+        n_r_val = int(val_mask_t[:, 0].sum().item())
+        print(f"  Supervised: {n_r_val:,} radar cells in fixed val split", end="")
+        if multimodal and args.vision_mask_ratio > 0:
+            n_v_val = int(val_mask_t[:, 1].sum().item())
+            print(f" + {n_v_val:,} vision cells", end="")
+        print(" (fresh random splits each training epoch)")
 
     # ── Model ─────────────────────────────────────────────────────────────────
-    model = get_model(args.model).to(device)
+    in_ch = 4 if multimodal else 2
+    model = get_model(args.model, in_ch=in_ch).to(device)
 
     ckpt_dir  = Path(args.out_dir) / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -192,20 +263,51 @@ def train(args):
     opt   = torch.optim.Adam(model.parameters(), lr=args.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
 
-    print(f"\nTraining {args.model} for {args.epochs} epochs "
-          f"(lr={args.lr}, lambda_smooth={args.lambda_smooth}) ...")
+    if args.mask_ratio > 0:
+        mode_str = f"radar supervised (mask_ratio={args.mask_ratio}"
+        if args.supervise_kept:
+            mode_str += " +kept"
+        mode_str += ")"
+    else:
+        mode_str = "radar self-supervised"
+    if multimodal:
+        if args.vision_mask_ratio > 0:
+            mode_str += f" + vision supervised (vision_mask_ratio={args.vision_mask_ratio})"
+        else:
+            mode_str += " + vision context (no vision loss)"
+    print(f"\nTraining {args.model} (in_ch={in_ch}) for {args.epochs} epochs "
+          f"(lr={args.lr}, lambda_smooth={args.lambda_smooth}, {mode_str}) ...")
 
     best_loss = float("inf")
 
     for epoch in range(1, args.epochs + 1):
         model.train()
 
-        inp_aug, _, _ = dataset[0]
+        if supervised:
+            # Fetch input and loss mask from the SAME dataset call so they share
+            # a consistent held-out split each epoch (random augmentation).
+            inp_aug, _, mask_aug = dataset[0]
+            train_mask = mask_aug.unsqueeze(0).to(device)
+        else:
+            inp_aug, _, _ = dataset[0]
+            train_mask = mask_t
+
         inp_aug = inp_aug.unsqueeze(0).to(device)
 
         opt.zero_grad()
-        pred        = model(inp_aug)
-        loss_mse    = masked_mse(pred, target_t, mask_t)
+        pred = model(inp_aug)
+
+        # Loss: single-channel pred supervised by each modality's held-out cells.
+        # In multimodal mode pred (B,1,H,W) is compared against radar target
+        # (ch 0) and vision target (ch 1) using their respective loss masks.
+        if multimodal:
+            loss_mse = (
+                args.lambda_radar  * masked_mse(pred, target_t[:, 0:1], train_mask[:, 0:1])
+              + args.lambda_vision * masked_mse(pred, target_t[:, 1:2], train_mask[:, 1:2])
+            )
+        else:
+            loss_mse = masked_mse(pred, target_t, train_mask)
+
         loss_smooth = smoothness_loss(pred)
         loss        = loss_mse + args.lambda_smooth * loss_smooth
 
@@ -213,22 +315,45 @@ def train(args):
         opt.step()
         sched.step()
 
+        # ── Validation (supervised mode only) ──────────────────────────────
+        # Evaluate on the fixed held-out split with a clean (noise-free) input.
+        # This is a genuine measure of interpolation quality and is used to
+        # select the best checkpoint.
+        val_mse = None
+        if val_inp_t is not None:
+            model.eval()
+            with torch.no_grad():
+                pred_val = model(val_inp_t)
+                if multimodal:
+                    val_mse = (
+                        args.lambda_radar  * masked_mse(pred_val, target_t[:, 0:1], val_mask_t[:, 0:1])
+                      + args.lambda_vision * masked_mse(pred_val, target_t[:, 1:2], val_mask_t[:, 1:2])
+                    ).item()
+                else:
+                    val_mse = masked_mse(pred_val, target_t, val_mask_t).item()
+            model.train()
+
         if epoch % args.print_every == 0 or epoch == 1:
+            val_str = f"  val_mse={val_mse:.6f}" if val_mse is not None else ""
             print(f"  epoch {epoch:>5d}/{args.epochs}  "
                   f"loss={loss.item():.6f}  "
                   f"(mse={loss_mse.item():.6f}  "
-                  f"smooth={loss_smooth.item():.6f})  "
-                  f"lr={sched.get_last_lr()[0]:.2e}")
+                  f"smooth={loss_smooth.item():.6f})"
+                  f"{val_str}  lr={sched.get_last_lr()[0]:.2e}")
 
-        if loss.item() < best_loss:
-            best_loss = loss.item()
+        # Use val_mse for checkpoint selection in supervised mode — it reflects
+        # generalisation to unseen cells, not just reconstruction of seen ones.
+        ckpt_metric = val_mse if val_mse is not None else loss.item()
+        if ckpt_metric < best_loss:
+            best_loss = ckpt_metric
             torch.save(model.state_dict(), best_ckpt)
 
         if epoch % args.save_every == 0:
             torch.save(model.state_dict(),
                        ckpt_dir / f"{args.model}_epoch{epoch:04d}.pt")
 
-    print(f"\nBest loss: {best_loss:.6f}")
+    best_label = "val_mse" if supervised else "loss"
+    print(f"\nBest {best_label}: {best_loss:.6f}")
     print(f"Best checkpoint: {best_ckpt}")
 
     # Reload best weights before inference
@@ -242,18 +367,21 @@ def train(args):
 # CLI
 # =============================================================================
 
+_REPO = Path(__file__).resolve().parent.parent   # network/train.py -> repo root
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Train depth completion network on sparse point cloud"
     )
-    parser.add_argument("--processed_dir", default="../processed",
+    parser.add_argument("--processed_dir", default=str(_REPO / "processed"),
                         help="Output directory from preprocess.py")
-    parser.add_argument("--data_dir",      default="..",
-                        help="Raw data directory (cameras.bin, images.bin)")
-    parser.add_argument("--out_dir",       default="../processed",
+    parser.add_argument("--data_dir",      default=str(_REPO / "data"),
+                        help="Raw data directory (cameras.bin, images.bin, *.bin radar)")
+    parser.add_argument("--out_dir",       default=str(_REPO / "processed"),
                         help="Where to save generated clouds and checkpoints")
     parser.add_argument("--model",         default=DEFAULT_MODEL,
-                        choices=["simple_cnn", "unet_small", "unet_deep"],
+                        choices=["simple_cnn", "unet_small", "unet_attn", "unet_deep"],
                         help=f"Network architecture (default: {DEFAULT_MODEL})")
     parser.add_argument("--resume",        default=None,
                         help="Checkpoint .pt to load (for resume or inference)")
@@ -264,8 +392,22 @@ def main():
     parser.add_argument("--az_step",       type=float, default=AZ_STEP)
     parser.add_argument("--el_step",       type=float, default=EL_STEP)
     parser.add_argument("--lambda_smooth", type=float, default=DEFAULT_LAMBDA_SMOOTH)
-    parser.add_argument("--print_every",   type=int,   default=DEFAULT_PRINT_EVERY)
-    parser.add_argument("--save_every",    type=int,   default=DEFAULT_SAVE_EVERY)
+    parser.add_argument("--print_every",    type=int,   default=DEFAULT_PRINT_EVERY)
+    parser.add_argument("--save_every",     type=int,   default=DEFAULT_SAVE_EVERY)
+    parser.add_argument("--mask_ratio",        type=float, default=DEFAULT_MASK_RATIO,
+                        help="Fraction of observed radar cells held out as supervised targets "
+                             "(0 = self-supervised; 0.5 = hold-out half; default: 0)")
+    parser.add_argument("--supervise_kept",    action="store_true", default=DEFAULT_SUPERVISE_KEPT,
+                        help="Also compute radar loss on kept (input) cells, not just held-out")
+    parser.add_argument("--vision_mask_ratio", type=float, default=None,
+                        help="Enable multimodal mode: project vision into radar FOV. "
+                             "None = radar-only (default). "
+                             "0.0 = use all in-FOV vision as context (no vision loss). "
+                             ">0  = also hold out that fraction of vision cells as targets.")
+    parser.add_argument("--lambda_radar",      type=float, default=LAMBDA_RADAR,
+                        help=f"Loss weight for radar cells in multimodal mode (default: {LAMBDA_RADAR})")
+    parser.add_argument("--lambda_vision",     type=float, default=LAMBDA_VISION,
+                        help=f"Loss weight for vision cells in multimodal mode (default: {LAMBDA_VISION})")
     args = parser.parse_args()
     train(args)
 

@@ -66,20 +66,48 @@ organized/
 
 All tunable constants live in [`config.py`](config.py). Change a value there and it propagates everywhere — no hunting through individual scripts.
 
+**Dataset / sensor**
+
 | Constant | Default | Description |
 |---|---|---|
 | `RADAR_FRAME` | `"00750"` | Frame number of the radar `.bin` file |
-| `MAX_INTERP_DIST` | `3.0` | Max angular distance (°) from a real radar return within which predictions are accepted |
+| `RCS_CLUTTER_THRESHOLD` | `-35.0` | dBsm; returns below this are likely clutter (not yet wired in) |
+
+**Spherical grid**
+
+| Constant | Default | Description |
+|---|---|---|
 | `AZ_STEP` | `1.0` | Azimuth grid resolution (degrees) |
 | `EL_STEP` | `1.0` | Elevation grid resolution (degrees) |
-| `AUG_NOISE_STD` | `0.005` | Std of Gaussian noise added to depth input during training |
-| `RCS_CLUTTER_THRESHOLD` | `-35.0` | dBsm; returns below this are likely clutter (not yet wired in) |
+| `MAX_INTERP_DIST` | `3.0` | Max angular distance (°) from a real return within which network predictions are accepted at inference |
+
+**Training**
+
+| Constant | Default | Description |
+|---|---|---|
 | `DEFAULT_MODEL` | `"unet_small"` | Network architecture used when `--model` is not specified |
-| `DEFAULT_EPOCHS` | `500` | Default training epochs |
-| `DEFAULT_LR` | `1e-3` | Default learning rate |
+| `DEFAULT_EPOCHS` | `500` | Training epochs |
+| `DEFAULT_LR` | `1e-3` | Adam learning rate |
 | `DEFAULT_LAMBDA_SMOOTH` | `0.01` | Total-variation smoothness loss weight |
+| `DEFAULT_MASK_RATIO` | `0.0` | Fraction of observed cells held out as supervised targets (0 = self-supervised) |
+| `DEFAULT_SUPERVISE_KEPT` | `False` | Also compute loss on kept (input) cells when masking |
+| `AUG_NOISE_STD` | `0.005` | Std of Gaussian depth noise added to input during training |
+| `PRED_DEPTH_MIN` | `0.01` | Minimum normalised predicted depth accepted at inference (rejects near-zero outputs) |
+| `ATTN_NUM_HEADS` | `8` | Multi-head attention heads in `unet_attn` bottleneck |
 | `DEFAULT_PRINT_EVERY` | `50` | Print loss every N epochs |
 | `DEFAULT_SAVE_EVERY` | `100` | Save periodic checkpoint every N epochs |
+
+**Multimodal training**
+
+| Constant | Default | Description |
+|---|---|---|
+| `LAMBDA_RADAR` | `1.0` | Loss weight applied to radar held-out cells in multimodal training |
+| `LAMBDA_VISION` | `0.5` | Loss weight applied to vision held-out cells in multimodal training (lower because vision is already denser and radar completion is the primary objective) |
+
+**Visualisation**
+
+| Constant | Default | Description |
+|---|---|---|
 | `VIZ_MAX_PTS` | `200 000` | Subsample clouds larger than this for Plotly rendering |
 
 ---
@@ -112,21 +140,20 @@ Writes `points3D.bin` + `cameras.bin` + `images.bin` in COLMAP format for evalua
 Interactive 3D plotly viewer. Accepts any number of named point clouds including extra overlays (e.g. network output).
 
 ### `network/dataset.py`
-Converts the radar cloud to a 2D depth image in spherical space (azimuth × elevation grid, depth as pixel value). Only radar is used in spherical space — the radar sensor frame is the only frame where az/el/depth is physically meaningful. Vision is merged back in COLMAP frame at the end.
-
-At inference, predictions are filtered to only cells within `MAX_INTERP_DIST` degrees (default `3.0`, set in `config.py`) of a real radar return, preventing the network from extrapolating into empty angular regions.
+Converts the radar cloud to a 2D depth image in spherical space (azimuth × elevation grid, depth as pixel value). See [Network Architecture](#network-architecture) for full details. Only radar is used in spherical space — the radar sensor frame is the only one where az/el/depth is physically meaningful. Vision is merged back in COLMAP frame at the end.
 
 ### `network/models.py`
-Three architectures, all with the same interface `(B, 2, H, W) → (B, 1, H, W)`:
+Four architectures, all sharing the same output interface `(B, 1, H, W)` with `Sigmoid` output (normalised depth in (0, 1)). Input channels adapt automatically: `in_ch=2` (radar-only) or `in_ch=4` (multimodal — set by `--vision_mask_ratio`).
 
 | Name | Description | Params |
 |------|-------------|--------|
+| `unet_small` | Lightweight U-Net, 3 levels, 32–256 channels. **Default.** | ~1.9M |
+| `unet_attn` | `unet_small` + self-attention at bottleneck for global depth context. | ~3.9M |
 | `simple_cnn` | Plain conv encoder-decoder, no skip connections. Fast sanity check. | ~200K |
-| `unet_small` | Lightweight U-Net, 3 levels, 32-128 channels. **Default.** | ~1.9M |
-| `unet_deep` | Deeper U-Net, 4 levels, 64-512 channels. More capacity, slower. | ~14M |
+| `unet_deep` | Deeper U-Net, 4 levels, 64–1024 channels. More capacity, slower. | ~14M |
 
 ### `network/train.py`
-Self-supervised training: the network learns to reproduce observed radar depth values (masked MSE loss) with a spatial smoothness regulariser (total variation). At inference, it predicts depth for unobserved cells near the radar returns.
+Two training strategies — see [Training Strategies](#training-strategies) for details. At inference, predicts depth for unobserved cells near real radar returns, then back-projects to 3D.
 
 ### `network/evaluate.py`
 Computes symmetric Chamfer Distance:
@@ -172,29 +199,46 @@ Options:
 
 ### Step 4 — Train network
 
+**Self-supervised (original, all observed cells as target):**
 ```bash
 python network/train.py \
     --processed_dir processed \
     --data_dir data \
     --out_dir processed \
     --model unet_small \
-    --epochs 500 \
-    --lambda_smooth 0.01
+    --epochs 500
+```
+
+**Supervised hold-out masking (recommended — see [Training Strategies](#training-strategies)):**
+```bash
+python network/train.py \
+    --processed_dir processed \
+    --data_dir data \
+    --out_dir processed \
+    --model unet_attn \
+    --mask_ratio 0.5 \
+    --epochs 500
 ```
 
 Key options:
 ```
---model         simple_cnn | unet_small | unet_deep
---epochs        number of training epochs (default: 500)
---lr            learning rate (default: 1e-3)
---lambda_smooth smoothness regularisation weight (default: 0.01)
---az_step       azimuth grid resolution in degrees (default: 1.0)
---el_step       elevation grid resolution in degrees (default: 1.0)
---save_every    save checkpoint every N epochs (default: 100)
+--model               simple_cnn | unet_small | unet_attn | unet_deep
+--mask_ratio          0 = self-supervised; 0.5 = hold out 50% of radar cells (default: 0)
+--supervise_kept      also compute radar loss on kept (input) cells, not just held-out
+--vision_mask_ratio   None = radar-only (default); 0.0 = vision as context; 0.3 = also
+                      hold out 30% of in-FOV vision cells as targets (enables multimodal)
+--lambda_radar        radar loss weight in multimodal mode (default: 1.0)
+--lambda_vision       vision loss weight in multimodal mode (default: 0.5)
+--epochs              training epochs (default: 500)
+--lr                  learning rate (default: 1e-3)
+--lambda_smooth       smoothness regularisation weight (default: 0.01)
+--az_step             azimuth grid resolution in degrees (default: 1.0)
+--el_step             elevation grid resolution in degrees (default: 1.0)
+--save_every          save checkpoint every N epochs (default: 100)
 ```
 
 Outputs saved to `processed/`:
-- `checkpoints/unet_small_best.pt` — best weights during training
+- `checkpoints/unet_attn_best.pt` — best weights during training
 - `generated_xyz.npy` — new points predicted by network
 - `generated_full_xyz.npy` — original merged cloud + new points
 - `submission/sparse/0/` — COLMAP model ready for evaluation
@@ -258,41 +302,182 @@ python export.py \
 
 ---
 
-## Network Architecture (default: `unet_small`)
+## Network Architecture
 
-The problem is framed as **2D depth image completion in radar spherical space**:
+### Why spherical space?
 
+The 430 radar points from a single frame are extremely sparse in 3D space — but they have natural structure in **spherical coordinates** (azimuth, elevation, depth). Points at similar azimuth/elevation angles and similar depth almost certainly belong to the same physical surface. This makes the radar data look like a sparse depth image when projected onto an az/el grid, and CNNs are exactly designed to exploit such local 2D structure.
+
+**Vision in spherical space (optional).** The vision cloud covers a ~360° scene while the radar has a ~120° forward-facing FOV. In radar-only mode, vision points scatter incoherently across a ~360° grid, so they are excluded. But the ~⅓ of vision points that *do* fall inside the radar's FOV can be projected onto the *same* az/el grid as radar, giving the network richer context for interpolation. Vision outside the radar FOV is always merged back in COLMAP frame at the output stage.
+
+### Grid representation
+
+**Radar-only mode** (default):
 ```
-radar cloud (430 pts)
-        ↓
-cartesian_to_spherical()
-        ↓
-2D depth image (az × el grid, ~32×147 cells, 7% occupied)
-        ↓
-U-Net: (2, H, W) → (1, H, W)
-  input ch 0: normalised depth (0 where unobserved)
-  input ch 1: binary mask (1 where observed)
-        ↓
-predicted depth image (all cells)
-        ↓
-proximity filter (only cells within 3° of a real return)
-depth clip (only depths within observed range)
-        ↓
-spherical_to_cartesian() → sensor Cartesian
-        ↓
-radar_to_colmap() → COLMAP world frame
-        ↓
-vstack with vision + radar → final output cloud
+radar sensor Cartesian (430 pts)
+        ↓  cartesian_to_spherical()
+azimuth × elevation grid at 1° resolution  (config: AZ_STEP, EL_STEP)
+  → approximately 32 rows × 147 cols ≈ 4700 cells
+  → ~430 occupied cells out of ~4700 = ~9% occupancy
+  → channel 0: normalised radar depth  (depth / depth_max, zero where unobserved)
+  → channel 1: radar binary mask       (1 where a real radar return exists)
 ```
 
-**Loss:**
+**Multimodal mode** (`--vision_mask_ratio`):
 ```
-L = masked_MSE(pred, target, mask) + λ * total_variation(pred)
+radar (430 pts) + vision in-FOV subset (~5 000 pts estimated)
+        ↓  cartesian_to_spherical() for both
+same azimuth × elevation grid
+  → channel 0: normalised radar depth
+  → channel 1: radar mask
+  → channel 2: normalised vision depth  (same depth_max as radar; clipped to [0, 1])
+  → channel 3: vision mask
 ```
-- `masked_MSE`: reproduces known radar depth values (self-supervised signal)
-- `total_variation`: spatial smoothness regulariser (λ=0.01 default)
 
-**Why spherical space?** Radar returns have natural structure in (az, el, depth) — nearby directions at similar depth belong to the same surface. A CNN can exploit this local structure to interpolate plausible depths between real returns, something that is much harder in raw Cartesian XYZ where sensor geometry is tangled with scene geometry.
+Both modalities are normalised by the radar's `depth_max`, so depth values are directly comparable in the shared [0, 1] scale. At inference, predictions are only accepted within `MAX_INTERP_DIST` degrees (default `3.0°`) of a real **radar** return — we generate new points near radar evidence, not near vision (which is already in the merged cloud). Predictions are also clipped to `[depth_min, depth_max]` and must exceed `PRED_DEPTH_MIN`.
+
+### Full pipeline
+
+```
+radar cloud (430 pts, sensor Cartesian)          vision cloud (16,906 pts, COLMAP)
+        ↓  cartesian_to_spherical()                      ↓  colmap_to_radar_sensor()
+                                                          ↓  cartesian_to_spherical()
+                                                          ↓  filter to radar az/el FOV
+                                                          (multimodal only)
+        ↓──────────────── az/el grid (H × W) ────────────↓
+2D input:  ch 0  radar depth norm                ch 2  vision depth norm  ← multimodal
+           ch 1  radar mask                      ch 3  vision mask        ← multimodal
+        ↓  network  (B, 2 or 4, H, W) → (B, 1, H, W)
+predicted unified depth image  —  Sigmoid output in (0, 1)
+        ↓  decode_prediction():
+           • keep only unobserved cells (radar mask == 0)
+           • keep only cells within MAX_INTERP_DIST° of a real radar return
+           • keep only cells with pred > PRED_DEPTH_MIN
+           • denormalise: depth = pred * depth_max
+        ↓  spherical_to_cartesian()   →   sensor Cartesian
+        ↓  radar_to_colmap()          →   COLMAP world frame
+        ↓  np.vstack([merged_xyz, xyz_new])
+final output cloud  (full vision cloud + radar + network-predicted new points)
+```
+
+> **Note:** the proximity filter always uses radar returns, not vision. We only generate *new* points near radar evidence — vision is already fully represented in `merged_xyz` and adding predictions near it would create near-duplicate points.
+
+### Architectures
+
+All four models share the output interface `(B, 1, H, W)` with `Sigmoid` output. Input channels are set automatically (`in_ch=2` radar-only, `in_ch=4` multimodal). Swap architecture with `--model`.
+
+| Name | Params (2-ch / 4-ch) | Description |
+|------|---------------------|-------------|
+| `unet_small` | ~1.9M / ~1.9M | 3-level U-Net, 32–256 channels, skip connections. **Default.** Good balance of quality and training speed. |
+| `unet_attn` | ~3.9M / ~3.9M | `unet_small` + multi-head self-attention at the bottleneck (~72 positions after 3 downsamples). Gives the network global context so a radar return at one azimuth can inform depth predictions at another, and — in multimodal mode — radar and vision cells at the same position mutually inform each other. **Recommended for multimodal.** |
+| `simple_cnn` | ~200K / ~200K | Plain encoder-decoder, no skip connections. Fast to train; use for a quick sanity check. |
+| `unet_deep` | ~14M / ~14M | 4-level U-Net, 64–1024 channels. More capacity; may help if the scene is complex but risks overfitting on a single radar frame. |
+
+> The parameter count is nearly the same regardless of input channels because the first convolutional layer is tiny relative to the rest of the network.
+
+### Training strategies
+
+Two modes, selected by `--mask_ratio`. All other settings (loss, smoothness, augmentation) work the same in both.
+
+---
+
+#### Self-supervised (default, `--mask_ratio 0`)
+
+The network is trained to reproduce the observed radar depth values from a **Gaussian-noise-corrupted copy** of the same input (denoising autoencoder style). The loss is computed only on the observed cells.
+
+```
+input : observed depth + noise (std AUG_NOISE_STD=0.005)  →  network  →  full depth image
+loss  : masked_MSE(pred, clean_depth, observed_mask)
+      + λ * total_variation(pred)
+```
+
+The self-supervised signal is weak — the network is penalised only on cells it already has data for. Generalisation to unobserved cells happens implicitly through the smoothness loss and skip connections.
+
+**Use when:** you want a quick baseline or don't want to tune masking hyperparameters.
+
+---
+
+#### Supervised hold-out masking (`--mask_ratio 0.5`)
+
+At each training step, **50% of the observed cells are randomly selected and hidden** from the network. The network is given only the remaining 50% and must predict the held-out half. The loss is computed *only on the held-out cells*, so the network is directly penalised for failing to interpolate depths it cannot see.
+
+```
+observed cells  ──random split──►  kept (50%)   →  input to network
+                                   held-out (50%) →  loss target only
+
+input : kept_depth + noise (std AUG_NOISE_STD)  →  network  →  full depth image
+loss  : masked_MSE(pred, clean_depth, held_out_mask)
+      + λ * total_variation(pred)
+```
+
+Because the split is re-randomised every epoch, the network sees all observed cells as both context and target across training — it cannot simply memorise positions.
+
+**Why random (not spatial blocks)?** The actual inference task is *local interpolation* — predicting cells within `MAX_INTERP_DIST`° of real returns. Random masking preserves neighbours of each held-out cell, giving the network the local context it needs to learn this interpolation. Masking spatial blocks would instead teach extrapolation.
+
+Add `--supervise_kept` to also compute loss on the kept (input) cells — this increases gradient signal per step at the cost of a slightly noisier training objective.
+
+**Use when:** you want better generalisation to unobserved cells. This is the recommended approach paired with `--model unet_attn`.
+
+---
+
+#### Multimodal: vision context + supervised (`--vision_mask_ratio`)
+
+Enables a 4-channel input by projecting the vision cloud's in-FOV subset onto the radar's az/el grid. This lets the network see a much denser depth signal — vision has ~5 000× more in-FOV points than radar — so gaps between radar returns can be filled using surface geometry already measured by the cameras.
+
+**What gets projected**: only vision points inside the radar's azimuth/elevation bounding box (~120° forward FOV). Vision points outside that box cannot be placed on the grid; they are still merged into the final output in COLMAP frame as usual.
+
+**Training objective**: the network outputs a single depth channel supervised by both modalities through weighted losses:
+
+```
+L = LAMBDA_RADAR  * masked_MSE(pred, radar_depth,  radar_held_out_mask)
+  + LAMBDA_VISION * masked_MSE(pred, vision_depth, vision_held_out_mask)
+  + λ * total_variation(pred)
+```
+
+Both depth images are normalised by the same `depth_max` (radar's observed max), so the targets are on the same scale and the single output channel predicts "depth at this az/el cell regardless of which sensor observed it."
+
+**Attention across modalities**: in `unet_attn`, the self-attention at the bottleneck lets every spatial position attend to every other, so a vision cell at (az=30°, el=5°) with depth=12 m directly informs a nearby radar gap and vice versa — without any explicit cross-modal matching logic.
+
+**Three sub-modes**:
+
+| `--vision_mask_ratio` | What changes |
+|---|---|
+| *(not set)* | Radar-only; vision merged in COLMAP frame only (default) |
+| `0.0` | Vision projected as extra context channels; no vision prediction loss |
+| `0.3` | Vision projected + 30% of in-FOV vision cells held out and supervised |
+
+```bash
+# Multimodal: vision as context only (radar supervised as before)
+python network/train.py \
+    --processed_dir processed \
+    --data_dir data \
+    --model unet_attn \
+    --mask_ratio 0.5 \
+    --vision_mask_ratio 0.0 \
+    --epochs 500
+
+# Multimodal: both modalities supervised
+python network/train.py \
+    --processed_dir processed \
+    --data_dir data \
+    --model unet_attn \
+    --mask_ratio 0.5 \
+    --vision_mask_ratio 0.3 \
+    --epochs 500
+
+# Tune per-modality loss weights (defaults: lambda_radar=1.0, lambda_vision=0.5)
+python network/train.py \
+    --processed_dir processed \
+    --data_dir data \
+    --model unet_attn \
+    --mask_ratio 0.5 \
+    --vision_mask_ratio 0.3 \
+    --lambda_radar 1.0 \
+    --lambda_vision 0.5 \
+    --epochs 500
+```
+
+**Use when:** you want the network to exploit the denser vision geometry to better interpolate between sparse radar returns. Pair with `--model unet_attn` so the attention layer can integrate information across both modalities.
 
 ---
 

@@ -1,21 +1,24 @@
 """
 dataset.py
 ==========
-Converts the preprocessed radar point cloud (.npy arrays from preprocess.py)
+Converts the preprocessed point cloud (.npy arrays from preprocess.py)
 into a 2D depth image representation for network training.
 
-Only the radar cloud is used in spherical space — this is the sensor frame
-where azimuth/elevation/depth is physically meaningful. Vision points are
-merged back in at the final output stage in train.py.
+By default only the radar cloud is placed on the grid (radar-only mode).
+When vision_mask_ratio is provided, vision points that fall within the
+radar's ~120° forward FOV are also projected onto the same az/el grid,
+giving the network 4 input channels instead of 2.
 
 Grid layout:
-    rows    = elevation bins
-    cols    = azimuth bins
-    channel 0 = normalised depth  (0 where no measurement)
-    channel 1 = binary mask       (1 where we have a real measurement)
+    rows    = elevation bins  (H)
+    cols    = azimuth bins    (W)
+    ch 0    = normalised radar depth   (0 where no measurement)
+    ch 1    = radar binary mask        (1 where we have a real radar return)
+    ch 2    = normalised vision depth  (multimodal only; 0 outside FOV/empty)
+    ch 3    = vision binary mask       (multimodal only)
 
-The network's job: given channels [depth, mask] as input, predict a
-completed depth map for ALL grid cells.
+The network's job: given the input channels, predict a completed single-channel
+depth map for ALL grid cells.
 At inference, only cells within MAX_INTERP_DIST degrees of a real radar
 return are used — this prevents the network from extrapolating into empty
 angular regions where there is no real surface evidence.
@@ -31,8 +34,9 @@ from scipy.spatial import cKDTree
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from coords import cartesian_to_spherical
-from config import RADAR_FRAME, MAX_INTERP_DIST, AZ_STEP, EL_STEP, AUG_NOISE_STD
+from coords import cartesian_to_spherical, colmap_to_radar_sensor
+from config import (RADAR_FRAME, MAX_INTERP_DIST, AZ_STEP, EL_STEP, AUG_NOISE_STD,
+                    DEFAULT_MASK_RATIO, DEFAULT_SUPERVISE_KEPT, PRED_DEPTH_MIN)
 
 
 # =============================================================================
@@ -82,15 +86,26 @@ def _frame_stem(name: str) -> str:
 
 class DepthImageDataset(Dataset):
     """
-    Wraps the radar point cloud as a single-sample 2D depth image dataset.
+    Wraps the radar (and optionally vision) point cloud as a single-sample
+    2D depth image dataset on the radar sensor's az/el spherical grid.
 
-    The radar cloud is converted to the sensor's spherical frame
-    (azimuth, elevation, depth) and binned onto a regular grid.
-    The network learns to complete this sparse depth image.
+    Radar-only mode (default, vision_mask_ratio=None):
+        Input  (2, H, W): [radar_depth_norm, radar_mask]
+        Target (1, H, W): radar_depth_norm (clean)
+        Loss mask (1, H, W): held-out or all-observed radar cells
+
+    Multimodal mode (vision_mask_ratio is not None):
+        Vision points in the radar's ~120° forward FOV are projected into
+        the same az/el grid. The network gets 4 input channels and predicts
+        a single unified depth image supervised by both modalities.
+        Input  (4, H, W): [radar_depth_norm, radar_mask,
+                            vision_depth_norm, vision_mask]
+        Target (2, H, W): [radar_depth_norm, vision_depth_norm]
+        Loss mask (2, H, W): [radar_loss_mask, vision_loss_mask]
 
     At inference, predictions are only accepted within MAX_INTERP_DIST
-    degrees of an observed radar return, preventing extrapolation into
-    empty angular regions.
+    degrees of an observed radar return (regardless of mode), preventing
+    extrapolation into empty angular regions.
 
     Parameters
     ----------
@@ -107,6 +122,15 @@ class DepthImageDataset(Dataset):
     max_interp_dist : float
         Maximum angular distance (degrees) from a real return to trust
         network predictions. Default: MAX_INTERP_DIST (3.0)
+    mask_ratio : float
+        Fraction of observed radar cells to hold out as supervised targets.
+        0.0 = self-supervised; 0.5 = hold out 50% as targets.
+    supervise_kept : bool
+        If True (and mask_ratio > 0), also compute loss on the kept cells.
+    vision_mask_ratio : float | None
+        None  = radar-only mode (default, backward-compatible).
+        0.0   = project vision into grid as extra context; no vision loss.
+        >0    = also hold out that fraction of vision cells as targets.
     """
 
     def __init__(self, processed_dir: str,
@@ -114,13 +138,20 @@ class DepthImageDataset(Dataset):
                  az_step: float = AZ_STEP,
                  el_step: float = EL_STEP,
                  augment: bool  = False,
-                 max_interp_dist: float = MAX_INTERP_DIST):
-        self.processed_dir   = Path(processed_dir)
-        self.data_dir        = Path(data_dir)
-        self.az_step         = az_step
-        self.el_step         = el_step
-        self.augment         = augment
-        self.max_interp_dist = max_interp_dist
+                 max_interp_dist: float  = MAX_INTERP_DIST,
+                 mask_ratio: float       = DEFAULT_MASK_RATIO,
+                 supervise_kept: bool    = DEFAULT_SUPERVISE_KEPT,
+                 vision_mask_ratio       = None):
+        self.processed_dir    = Path(processed_dir)
+        self.data_dir         = Path(data_dir)
+        self.az_step          = az_step
+        self.el_step          = el_step
+        self.augment          = augment
+        self.max_interp_dist  = max_interp_dist
+        self.mask_ratio       = mask_ratio
+        self.supervise_kept   = supervise_kept
+        self.use_vision       = vision_mask_ratio is not None
+        self.vision_mask_ratio = float(vision_mask_ratio) if vision_mask_ratio is not None else 0.0
 
         # ── Load radar raw data ───────────────────────────────────────────────
         radar_raw = np.load(self.processed_dir / "radar_raw.npy")    # (M, 7)
@@ -199,10 +230,58 @@ class DepthImageDataset(Dataset):
                       (self.dist_to_obs <= max_interp_dist)).sum())
 
         print(f"DepthImageDataset: grid {self.H}x{self.W}, "
-              f"{int(mask_image.sum()):,} observed, "
+              f"{int(mask_image.sum()):,} radar cells observed, "
               f"{n_near:,} predictable cells "
               f"(within {max_interp_dist}° of a return), "
               f"depth [{self.depth_min:.1f}, {self.depth_max:.1f}] m")
+
+        # ── Optional: project vision cloud into the same az/el grid ──────────
+        # Only vision points inside the radar's az/el bounding box and facing
+        # forward (depth > 0) can be placed on the grid. Points outside the
+        # radar FOV are not reachable by this representation and are still
+        # merged in COLMAP frame at the output stage.
+        self.vision_depth_norm  = None
+        self.vision_mask_image  = None
+
+        if self.use_vision:
+            vision_xyz    = np.load(self.processed_dir / "vision_xyz.npy")   # (N, 3) COLMAP
+            vision_sensor = colmap_to_radar_sensor(vision_xyz, self.cam_R, self.cam_t, self.scale)
+            vsph          = cartesian_to_spherical(vision_sensor)             # (N, 3) az,el,depth
+
+            valid = (
+                (vsph[:, 2] > 0) &
+                (vsph[:, 0] >= self.az_min) & (vsph[:, 0] <= self.az_max) &
+                (vsph[:, 1] >= self.el_min) & (vsph[:, 1] <= self.el_max)
+            )
+            vsph = vsph[valid]
+
+            vdepth_img = np.zeros((self.H, self.W), dtype=np.float32)
+            vmask_img  = np.zeros((self.H, self.W), dtype=np.float32)
+            vcell      = [[[] for _ in range(self.W)] for _ in range(self.H)]
+
+            vai = np.clip(((vsph[:, 0] - self.az_min) / az_step).astype(int), 0, self.W - 1)
+            vei = np.clip(((vsph[:, 1] - self.el_min) / el_step).astype(int), 0, self.H - 1)
+
+            for i in range(len(vsph)):
+                vcell[vei[i]][vai[i]].append(vsph[i, 2])
+
+            for row in range(self.H):
+                for col in range(self.W):
+                    if vcell[row][col]:
+                        vdepth_img[row, col] = float(np.median(vcell[row][col]))
+                        vmask_img[row, col]  = 1.0
+
+            # Normalise by the same depth_max used for radar so both modalities
+            # are on the same [0, 1] scale; clip in case vision is slightly deeper.
+            self.vision_depth_norm = np.clip(
+                vdepth_img / (self.depth_max + 1e-8), 0.0, 1.0
+            ) * vmask_img
+            self.vision_mask_image = vmask_img
+
+            n_v = int(vmask_img.sum())
+            print(f"  Vision in radar FOV: {int(valid.sum()):,} pts → "
+                  f"{n_v:,} occupied cells "
+                  f"({100 * n_v / (self.H * self.W):.1f}%)")
 
     # -------------------------------------------------------------------------
 
@@ -213,24 +292,87 @@ class DepthImageDataset(Dataset):
         """
         Returns
         -------
-        input_tensor : (2, H, W) float32 — [norm_depth, mask]
-        target_tensor: (1, H, W) float32 — norm_depth
-        mask_tensor  : (1, H, W) float32 — 1 where measurement exists
+        Radar-only mode (use_vision=False):
+            inp       : (2, H, W) — [radar_depth_norm, radar_mask]
+            target    : (1, H, W) — clean radar_depth_norm
+            loss_mask : (1, H, W) — cells to supervise
+
+        Multimodal mode (use_vision=True):
+            inp       : (4, H, W) — [radar_depth_norm, radar_mask,
+                                      vision_depth_norm, vision_mask]
+            target    : (2, H, W) — [clean_radar_depth, clean_vision_depth]
+            loss_mask : (2, H, W) — [radar_loss_mask, vision_loss_mask]
+                        ch 0: radar held-out (or all-observed if mask_ratio==0)
+                        ch 1: vision held-out (zeros if vision_mask_ratio==0)
         """
-        depth = self.depth_norm.copy()
-        mask  = self.mask_image.copy()
+        depth = self.depth_norm.copy()   # (H, W) normalised radar depth
+        mask  = self.mask_image.copy()   # (H, W) radar binary mask
 
-        if self.augment:
-            noise = np.random.normal(0, AUG_NOISE_STD, depth.shape).astype(np.float32)
-            depth = depth + noise * mask
+        # ── Radar channels ────────────────────────────────────────────────────
+        if self.mask_ratio > 0:
+            obs_idx   = np.flatnonzero(mask)
+            n_hold    = max(1, int(len(obs_idx) * self.mask_ratio))
+            held_flat = np.random.choice(obs_idx, n_hold, replace=False)
 
-        inp    = np.stack([depth, mask], axis=0)
-        target = self.depth_norm[np.newaxis]   # always clean: noise is input-only
-        mask_t = mask[np.newaxis]
+            held_mask   = np.zeros_like(mask)
+            held_mask.flat[held_flat] = 1.0
 
-        return (torch.from_numpy(inp),
-                torch.from_numpy(target),
-                torch.from_numpy(mask_t))
+            input_mask        = mask - held_mask
+            depth_input       = depth * input_mask
+            radar_loss_mask   = mask if self.supervise_kept else held_mask
+
+            if self.augment:
+                noise = np.random.normal(0, AUG_NOISE_STD, depth_input.shape).astype(np.float32)
+                depth_input = depth_input + noise * input_mask
+
+            radar_inp = np.stack([depth_input, input_mask], axis=0)
+        else:
+            if self.augment:
+                noise = np.random.normal(0, AUG_NOISE_STD, depth.shape).astype(np.float32)
+                depth = depth + noise * mask
+            radar_inp       = np.stack([depth, mask], axis=0)
+            radar_loss_mask = mask
+
+        # ── Vision channels (multimodal only) ────────────────────────────────
+        if self.use_vision:
+            vdepth = self.vision_depth_norm.copy()   # (H, W)
+            vmask  = self.vision_mask_image.copy()   # (H, W)
+
+            vobs_idx = np.flatnonzero(vmask)
+            if self.vision_mask_ratio > 0 and len(vobs_idx) > 0:
+                n_vhold    = max(1, int(len(vobs_idx) * self.vision_mask_ratio))
+                vheld_flat = np.random.choice(vobs_idx, n_vhold, replace=False)
+
+                vheld_mask   = np.zeros_like(vmask)
+                vheld_mask.flat[vheld_flat] = 1.0
+
+                vinput_mask  = vmask - vheld_mask
+                vdepth_input = vdepth * vinput_mask
+
+                if self.augment:
+                    vnoise = np.random.normal(0, AUG_NOISE_STD, vdepth_input.shape).astype(np.float32)
+                    vdepth_input = vdepth_input + vnoise * vinput_mask
+
+                vision_inp       = np.stack([vdepth_input, vinput_mask], axis=0)
+                vision_loss_mask = vheld_mask
+            else:
+                # Context-only (vision_mask_ratio=0) or no in-FOV vision cells:
+                # pass full vision as input, apply no vision prediction loss.
+                vision_inp       = np.stack([vdepth, vmask], axis=0)
+                vision_loss_mask = np.zeros_like(vmask)
+
+            inp       = np.concatenate([radar_inp, vision_inp], axis=0)    # (4, H, W)
+            target    = np.stack([self.depth_norm,
+                                  self.vision_depth_norm], axis=0)         # (2, H, W)
+            loss_mask = np.stack([radar_loss_mask, vision_loss_mask], axis=0)  # (2, H, W)
+        else:
+            inp       = radar_inp                        # (2, H, W)
+            target    = self.depth_norm[np.newaxis]      # (1, H, W)
+            loss_mask = radar_loss_mask[np.newaxis]      # (1, H, W)
+
+        return (torch.from_numpy(inp.astype(np.float32)),
+                torch.from_numpy(target.astype(np.float32)),
+                torch.from_numpy(loss_mask.astype(np.float32)))
 
     # -------------------------------------------------------------------------
 
@@ -265,7 +407,7 @@ class DepthImageDataset(Dataset):
         proximity_mask = self.dist_to_obs <= self.max_interp_dist
         new_mask = (
             (self.mask_image == 0) &
-            (pred_depth > 0.01) &
+            (pred_depth > PRED_DEPTH_MIN) &
             proximity_mask
         )
 

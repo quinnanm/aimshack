@@ -4,21 +4,29 @@ models.py
 Network architectures for depth image completion.
 
 All models share the same interface:
-    input  : (B, 2, H, W) — [normalised_depth, mask]
-    output : (B, 1, H, W) — predicted normalised depth in (0, 1) for ALL cells
+    input  : (B, in_ch, H, W) — in_ch=2 radar-only, in_ch=4 multimodal
+               ch 0: normalised depth   ch 1: observation mask
+               ch 2: vision depth (opt) ch 3: vision mask (opt)
+    output : (B, 1, H, W) — predicted unified depth in (0, 1) for ALL cells
 
-To try a different architecture, change the MODEL_NAME in train.py.
+in_ch is passed by train.py automatically based on --vision_mask_ratio.
 Add new architectures here following the same input/output contract.
 
 Available models:
-    'unet_small'   — lightweight U-Net (default, good starting point)
-    'simple_cnn'   — plain conv stack, no skip connections (faster, weaker)
-    'unet_deep'    — deeper U-Net with more channels (slower, more capacity)
+    'unet_small'   — lightweight U-Net (default, good starting point)         ~1.9 M params
+    'unet_attn'    — UNetSmall + self-attention at bottleneck (global context) ~3.9 M params
+    'simple_cnn'   — plain conv stack, no skip connections (faster, weaker)   ~200 K params
+    'unet_deep'    — deeper U-Net with more channels (slower, more capacity)   ~14 M params
 """
+
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from config import ATTN_NUM_HEADS
 
 
 # =============================================================================
@@ -194,12 +202,73 @@ class UNetDeep(nn.Module):
 
 
 # =============================================================================
+# Model 4: unet_attn
+# UNetSmall + self-attention at the bottleneck.
+# Self-attention lets every bottleneck position attend to all others, giving the
+# network global depth context (e.g. a distant road matches a nearby road depth).
+# The bottleneck is ~4×18 = 72 positions — cheap enough for full attention.
+# =============================================================================
+
+class SelfAttentionBlock(nn.Module):
+    """Multi-head self-attention over all spatial positions (flattened H×W as sequence)."""
+    def __init__(self, channels: int, num_heads: int = ATTN_NUM_HEADS):
+        super().__init__()
+        self.norm = nn.LayerNorm(channels)
+        self.attn = nn.MultiheadAttention(channels, num_heads, batch_first=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, C, H, W = x.shape
+        seq      = x.flatten(2).permute(0, 2, 1)          # (B, H*W, C)
+        seq_norm = self.norm(seq)
+        out, _   = self.attn(seq_norm, seq_norm, seq_norm)
+        seq      = seq + out                               # residual
+        return seq.permute(0, 2, 1).view(B, C, H, W)
+
+
+class UNetAttn(nn.Module):
+    """
+    UNetSmall with a self-attention block inserted after the convolutional bridge.
+    Identical encoder/decoder to UNetSmall; attention adds global context at the
+    bottleneck without changing the skip-connection structure.
+    """
+    def __init__(self, in_ch: int = 2):
+        super().__init__()
+        self.down1  = DownBlock(in_ch, 32)
+        self.down2  = DownBlock(32,    64)
+        self.down3  = DownBlock(64,    128)
+        self.bridge = nn.Sequential(
+            ConvBnRelu(128, 256),
+            ConvBnRelu(256, 256),
+        )
+        self.attn   = SelfAttentionBlock(256, num_heads=ATTN_NUM_HEADS)
+        self.up3    = UpBlock(256, 128, 128)
+        self.up2    = UpBlock(128, 64,  64)
+        self.up1    = UpBlock(64,  32,  32)
+        self.head   = nn.Sequential(
+            nn.Conv2d(32, 1, kernel_size=1),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, x):
+        x, s1 = self.down1(x)
+        x, s2 = self.down2(x)
+        x, s3 = self.down3(x)
+        x      = self.bridge(x)
+        x      = self.attn(x)
+        x      = self.up3(x, s3)
+        x      = self.up2(x, s2)
+        x      = self.up1(x, s1)
+        return self.head(x)
+
+
+# =============================================================================
 # Registry — add new models here
 # =============================================================================
 
 MODELS = {
     "simple_cnn": SimpleCNN,
     "unet_small": UNetSmall,
+    "unet_attn":  UNetAttn,
     "unet_deep":  UNetDeep,
 }
 

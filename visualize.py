@@ -35,9 +35,13 @@ Usage (API):
 """
 
 import os
+import sys
 import argparse
 import numpy as np
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from config import VIZ_MAX_PTS
 
 
 # =============================================================================
@@ -95,7 +99,7 @@ def load_processed(processed_dir: str) -> dict:
 
 
 def plot_clouds(clouds: dict, title: str = "Point Cloud Visualization",
-                max_pts: int = 200_000):
+                max_pts: int = VIZ_MAX_PTS):
     """
     Plot any number of named point clouds in a single interactive 3D figure.
 
@@ -190,7 +194,7 @@ def main():
                              "Format: path/to/xyz.npy:LegendName:color  "
                              "e.g. generated_xyz.npy:Generated:blue")
     parser.add_argument("--title", default="Point Cloud Visualization")
-    parser.add_argument("--max_pts", type=int, default=200_000)
+    parser.add_argument("--max_pts", type=int, default=VIZ_MAX_PTS)
     args = parser.parse_args()
 
     # Load baseline clouds

@@ -188,11 +188,11 @@ def main():
                         choices=["vision", "radar", "merged"],
                         default=["vision", "radar"],
                         help="Which baseline clouds to show (default: vision radar)")
-    parser.add_argument("--extra", nargs="+", default=[],
+    parser.add_argument("--extra", action="append", default=[],
                         metavar="FILE:NAME:COLOR",
-                        help="Extra point clouds to overlay. "
+                        help="Extra point clouds to overlay (repeat for multiple). "
                              "Format: path/to/xyz.npy:LegendName:color  "
-                             "e.g. generated_xyz.npy:Generated:blue")
+                             "e.g. --extra generated_xyz.npy:Generated:blue")
     parser.add_argument("--title", default="Point Cloud Visualization")
     parser.add_argument("--max_pts", type=int, default=VIZ_MAX_PTS)
     args = parser.parse_args()

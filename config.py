@@ -20,7 +20,7 @@ MAX_INTERP_DIST = 3.0   # max angular distance (degrees) from a real radar retur
 
 # ── Training ──────────────────────────────────────────────────────────────────
 
-DEFAULT_MODEL          = "unet_small"
+DEFAULT_MODEL          = "unet_attn"
 DEFAULT_EPOCHS         = 500
 DEFAULT_LR             = 1e-3
 DEFAULT_LAMBDA_SMOOTH  = 0.01   # total-variation smoothness loss weight

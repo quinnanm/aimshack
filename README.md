@@ -5,15 +5,27 @@ Point cloud completion from sparse vision (SfM) and radar data.
 
 ---
 
+## Contents
+
+- [Installation](#installation)
+- [Quick Start (Recommended Workflows)](#quick-start-recommended-workflows)
+- [Repository Structure](#repository-structure)
+- [Configuration](#configuration)
+- [Module Descriptions](#module-descriptions)
+- [Step-by-Step Usage](#usage)
+- [Network Architecture](#network-architecture)
+
+---
+
 ## Installation
 
 ```bash
 pip install torch numpy scipy plotly pycolmap
 ```
 
-`transformers` and `pillow` are required for vision densification with Depth Anything v2:
+`transformers`, `pillow`, and `torchvision` are required for vision densification with Depth Anything v2:
 ```bash
-pip install transformers pillow
+pip install transformers pillow torchvision
 ```
 
 `plyfile` is optional — only needed if loading a dense MVS `.ply` file:
@@ -27,9 +39,9 @@ pip install plyfile
 
 ## Quick Start (Recommended Workflows)
 
-Two submission strategies, both starting from the same preprocessing step.
+**Start with Option 1.** Option 2 (dual model) is also recommended when you have the camera JPEG images available and want maximum point coverage.
 
-### Option 1 — Radar supervised (unet_attn)
+### Option 1 — Radar supervised (recommended)
 
 Trains a U-Net with self-attention to interpolate between sparse radar returns in spherical space, then merges new points into the vision+radar baseline cloud.
 
@@ -60,7 +72,7 @@ python network/evaluate.py \
 # Submission → processed/submission/sparse/0/
 ```
 
-### Option 2 — Dual model: radar supervised + Depth Anything vision
+### Option 2 — Dual model: radar supervised + Depth Anything vision (also recommended)
 
 Extends Option 1 by also densifying all 33 camera images with Depth Anything v2. The final submission merges radar-predicted new points with dense vision points.
 
@@ -77,14 +89,17 @@ python network/train.py \
     --mask_ratio 0.3 \
     --epochs 500
 
+# Extract camera images (one-time)
+unzip data/All_images.zip -d data/
+
 # Install vision dependencies (one-time)
-pip install transformers pillow
+pip install transformers pillow torchvision
 
 # Run Depth Anything densification and build dual submission
 python network/densify_vision.py \
     --processed_dir processed \
     --data_dir data \
-    --images_dir data/images \
+    --images_dir data/All_images \
     --radar_xyz processed/generated_xyz.npy
 
 # Visualize dual output
@@ -112,7 +127,10 @@ organized/
 │   ├── 00750.bin                  # Radar frame (430 pts, Nx7 float32)
 │   ├── cameras.bin                # COLMAP camera intrinsics
 │   ├── images.bin                 # COLMAP camera poses (33 frames)
-│   └── Sparse_COLMAP_All_images.zip  # Precomputed sparse SfM reconstruction
+│   ├── Sparse_COLMAP_All_images.zip  # Precomputed sparse SfM reconstruction
+│   ├── All_images.zip             # 33 camera JPEGs (00740.jpg–00772.jpg) — needed for
+│   │                              #   Depth Anything densification (Option 2)
+│   └── All_images/                # Extracted from All_images.zip (run: unzip data/All_images.zip -d data/)
 │
 ├── network/                       # Neural network pipeline
 │   ├── dataset.py                 # Converts radar cloud to 2D depth image
@@ -169,7 +187,7 @@ All tunable constants live in [`config.py`](config.py). Change a value there and
 
 | Constant | Default | Description |
 |---|---|---|
-| `DEFAULT_MODEL` | `"unet_small"` | Network architecture used when `--model` is not specified |
+| `DEFAULT_MODEL` | `"unet_attn"` | Network architecture used when `--model` is not specified |
 | `DEFAULT_EPOCHS` | `500` | Training epochs |
 | `DEFAULT_LR` | `1e-3` | Adam learning rate |
 | `DEFAULT_LAMBDA_SMOOTH` | `0.01` | Total-variation smoothness loss weight |
@@ -243,13 +261,13 @@ Four architectures, all sharing the same output interface `(B, 1, H, W)` with `S
 
 | Name | Description | Params |
 |------|-------------|--------|
-| `unet_small` | Lightweight U-Net, 3 levels, 32–256 channels. **Default.** | ~1.9M |
-| `unet_attn` | `unet_small` + self-attention at bottleneck for global depth context. | ~3.9M |
+| `unet_attn` | `unet_small` + self-attention at bottleneck for global depth context. **Recommended. Default.** | ~3.9M |
+| `unet_small` | Lightweight U-Net, 3 levels, 32–256 channels. Good balance of quality and speed. | ~1.9M |
 | `simple_cnn` | Plain conv encoder-decoder, no skip connections. Fast sanity check. | ~200K |
 | `unet_deep` | Deeper U-Net, 4 levels, 64–1024 channels. More capacity, slower. | ~14M |
 
 ### `network/train.py`
-Two training strategies — see [Training Strategies](#training-strategies) for details. At inference, predicts depth for unobserved cells near real radar returns, then back-projects to 3D. Writes `loss_history_<model>.json` after training for plotting.
+Three network training modes (self-supervised, supervised hold-out, multimodal) — see [Training Strategies](#training-strategies) for details. At inference, predicts depth for unobserved cells near real radar returns, back-projects to 3D, and merges with the baseline cloud. Writes `loss_history_<model>.json` after training for plotting.
 
 ### `network/densify_vision.py`
 Dense vision point cloud generation using **Depth Anything v2**. For each of the 33 camera images: runs the depth model, fits an affine scale to SfM anchor points visible in that image (converting from model metres to COLMAP units), back-projects every valid pixel to 3D, and voxel-downsamples. After merging all per-image clouds and applying the same 3D outlier filter as the radar model, produces `vision_dense_xyz.npy`. Optionally combines with radar network predictions to build a dual-model submission. Requires `pip install transformers pillow`.
@@ -318,7 +336,7 @@ python network/train.py \
     --data_dir data \
     --out_dir processed \
     --model unet_attn \
-    --mask_ratio 0.5 \
+    --mask_ratio 0.3 \
     --epochs 500
 ```
 
@@ -360,18 +378,23 @@ python network/plot_loss.py processed/loss_history_unet_attn.json --out loss.png
 Runs Depth Anything v2 on all 33 camera images to generate a dense point cloud, scale-aligned to COLMAP using the SfM points as anchors. Downloads the model (~97 MB) on first run.
 
 ```bash
+# Extract camera images (one-time — camera JPEGs come from All_images.zip)
+unzip data/All_images.zip -d data/
+
+# Install vision dependencies (one-time)
+pip install transformers pillow torchvision
+
 # Vision densification only (adds dense vision cloud to baseline)
-pip install transformers pillow   # one-time
 python network/densify_vision.py \
     --processed_dir processed \
     --data_dir data \
-    --images_dir data/images       # or wherever your JPEGs are
+    --images_dir data/All_images
 
 # Dual-model: combine with radar network predictions (run Step 4 first)
 python network/densify_vision.py \
     --processed_dir processed \
     --data_dir data \
-    --images_dir data/images \
+    --images_dir data/All_images \
     --radar_xyz processed/generated_xyz.npy
 ```
 
@@ -449,6 +472,27 @@ python export.py \
 
 ## Network Architecture
 
+### Overview
+
+All network architectures in this pipeline are **convolutional encoder-decoders** (U-Net style) that operate on a 2D depth image in radar spherical space. The shared approach:
+
+1. **Project** the 430-point radar cloud to a 2D image in spherical (azimuth × elevation) space — roughly 32×147 pixels at 1°/cell, ~9% occupied. The `unet_attn` model adds a multi-head self-attention block at the U-Net bottleneck, giving the network global context across the full depth image; the other models use local convolutional context only.
+
+2. **Train** to complete the sparse depth image. Loss = MSE on the supervised cells + total variation smoothness regularisation weighted by `--lambda_smooth`. Training uses **early stopping**: halts after `--patience` epochs without improvement in the tracked metric (validation MSE in supervised mode; total loss in self-supervised mode).
+
+3. **Filter at inference**: predicted depth values are accepted only within `MAX_INTERP_DIST°` of a real radar return (the proximity filter), clipped to the observed depth range, and must exceed `PRED_DEPTH_MIN`. This prevents the network from filling the entire az/el bounding box with a smooth surface.
+
+4. **Back-project and merge**: accepted predictions are converted from spherical to 3D sensor space, transformed to COLMAP world frame, and combined with the baseline vision+radar cloud:
+
+```
+baseline merged cloud  (16,906 vision + 430 radar points)
+  + network-predicted new points
+  [+ dense vision points, dual-model only]
+  = final output → points3D.bin
+```
+
+The submission file contains all points without any sensor-type label — the Chamfer Distance metric only uses xyz coordinates, so radar and vision points are indistinguishable in the output.
+
 ### Why spherical space?
 
 The 430 radar points from a single frame are extremely sparse in 3D space — but they have natural structure in **spherical coordinates** (azimuth, elevation, depth). Points at similar azimuth/elevation angles and similar depth almost certainly belong to the same physical surface. This makes the radar data look like a sparse depth image when projected onto an az/el grid, and CNNs are exactly designed to exploit such local 2D structure.
@@ -513,16 +557,16 @@ All four models share the output interface `(B, 1, H, W)` with `Sigmoid` output.
 
 | Name | Params (2-ch / 4-ch) | Description |
 |------|---------------------|-------------|
-| `unet_small` | ~1.9M / ~1.9M | 3-level U-Net, 32–256 channels, skip connections. **Default.** Good balance of quality and training speed. |
-| `unet_attn` | ~3.9M / ~3.9M | `unet_small` + multi-head self-attention at the bottleneck (~72 positions after 3 downsamples). Gives the network global context so a radar return at one azimuth can inform depth predictions at another, and — in multimodal mode — radar and vision cells at the same position mutually inform each other. **Recommended for multimodal.** |
-| `simple_cnn` | ~200K / ~200K | Plain encoder-decoder, no skip connections. Fast to train; use for a quick sanity check. |
-| `unet_deep` | ~14M / ~14M | 4-level U-Net, 64–1024 channels. More capacity; may help if the scene is complex but risks overfitting on a single radar frame. |
+| `unet_attn` | ~3.9M / ~3.9M | `unet_small` + multi-head self-attention at the bottleneck (~72 positions after 3 downsamples). Global context lets a radar return at one azimuth inform predictions elsewhere, and lets radar and vision cells mutually inform each other in multimodal mode. **Recommended. Default.** |
+| `unet_small` | ~1.9M / ~1.9M | 3-level U-Net, 32–256 channels, skip connections. Lighter option; good for quick iteration. |
+| `simple_cnn` | ~200K / ~200K | Plain encoder-decoder, no skip connections. Fast to train; use for a sanity check. |
+| `unet_deep` | ~14M / ~14M | 4-level U-Net, 64–1024 channels. More capacity; may help with complex scenes but risks overfitting on a single radar frame. |
 
 > The parameter count is nearly the same regardless of input channels because the first convolutional layer is tiny relative to the rest of the network.
 
 ### Training strategies
 
-Two modes, selected by `--mask_ratio`. All other settings (loss, smoothness, augmentation) work the same in both.
+Three network training modes (plus a separate vision densification pipeline — see [Dual model](#dual-model-radar-supervised--depth-anything-vision-densification)). Loss, smoothness regularisation, augmentation, and early stopping work the same across all network modes.
 
 ---
 
@@ -542,13 +586,13 @@ The self-supervised signal is weak — the network is penalised only on cells it
 
 ---
 
-#### Supervised hold-out masking (`--mask_ratio 0.5`)
+#### Supervised hold-out masking (`--mask_ratio 0.3`, recommended)
 
-At each training step, **50% of the observed cells are randomly selected and hidden** from the network. The network is given only the remaining 50% and must predict the held-out half. The loss is computed *only on the held-out cells*, so the network is directly penalised for failing to interpolate depths it cannot see.
+At each training step, a random fraction of observed cells (controlled by `--mask_ratio`, recommended value `0.3`) are hidden from the network. The network sees only the remaining cells and must predict the held-out ones. The loss is computed *only on the held-out cells*, so the network is directly penalised for failing to interpolate depths it cannot see.
 
 ```
-observed cells  ──random split──►  kept (50%)   →  input to network
-                                   held-out (50%) →  loss target only
+observed cells  ──random split──►  kept (1−mask_ratio)  →  input to network
+                                   held-out (mask_ratio) →  loss target only
 
 input : kept_depth + noise (std AUG_NOISE_STD)  →  network  →  full depth image
 loss  : masked_MSE(pred, clean_depth, held_out_mask)
@@ -561,7 +605,7 @@ Because the split is re-randomised every epoch, the network sees all observed ce
 
 Add `--supervise_kept` to also compute loss on the kept (input) cells — this increases gradient signal per step at the cost of a slightly noisier training objective.
 
-**Use when:** you want better generalisation to unobserved cells. This is the recommended approach paired with `--model unet_attn`.
+**Use when:** you want the best generalisation to unobserved cells. **This is the primary recommended approach**, paired with `--model unet_attn` and `--mask_ratio 0.3`.
 
 ---
 
@@ -628,7 +672,7 @@ python network/train.py \
 
 #### Dual model: radar supervised + Depth Anything vision densification
 
-The recommended submission strategy for maximum coverage. Two independent models are run separately and their outputs are merged — no joint training required.
+An also-recommended submission strategy for maximum point coverage. Two independent models run separately and their outputs are merged — no joint training required.
 
 **Radar model (`network/train.py`):**  
 `unet_attn` with supervised hold-out masking in radar spherical space. Produces a few hundred new points near existing radar returns. See [Supervised hold-out masking](#supervised-hold-out-masking) above.
@@ -647,7 +691,7 @@ merged_xyz  (baseline: 16,906 vision + 430 radar)
   = dual_model_xyz.npy  →  dual_submission/sparse/0/
 ```
 
-**Use when:** you want the highest total point coverage and have the 33 camera JPEGs available. The depth model downloads automatically (~97 MB) on first run. Requires `pip install transformers pillow`.
+**Use when:** you want the highest total point coverage. The 33 camera JPEGs (`00740.jpg`–`00772.jpg`) must be extracted first: `unzip data/All_images.zip -d data/`. The depth model downloads automatically (~97 MB) on first run. Requires `pip install transformers pillow torchvision`.
 
 ---
 

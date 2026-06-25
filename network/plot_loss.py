@@ -27,7 +27,9 @@ def main():
 
     epochs  = [h["epoch"]   for h in history]
     loss    = [h["loss"]    for h in history]
-    mse     = [h["mse"]     for h in history]
+    # "data" = training loss (MSE or Huber); old files used "mse" key
+    data       = [h.get("data", h.get("mse", 0)) for h in history]
+    data_label = "data"
     smooth  = [h["smooth"]  for h in history]
     val_mse = [h["val_mse"] for h in history]
     lrs     = [h["lr"]      for h in history]
@@ -49,7 +51,7 @@ def main():
 
         fig.add_trace(go.Scatter(x=epochs, y=loss,   name="total",
                                  line=dict(color="#4C72B0")), row=1, col=1)
-        fig.add_trace(go.Scatter(x=epochs, y=mse,    name="mse",
+        fig.add_trace(go.Scatter(x=epochs, y=data,   name=data_label,
                                  line=dict(color="#DD8452")), row=1, col=1)
         fig.add_trace(go.Scatter(x=epochs, y=smooth, name="smooth",
                                  line=dict(color="#55A868", dash="dot")), row=1, col=1)
@@ -82,8 +84,8 @@ def main():
 
         fig, axes = plt.subplots(2, 1, figsize=(10, 7), sharex=True)
 
-        axes[0].semilogy(epochs, loss,   label="total",  color="#4C72B0")
-        axes[0].semilogy(epochs, mse,    label="mse",    color="#DD8452")
+        axes[0].semilogy(epochs, loss,   label="total",     color="#4C72B0")
+        axes[0].semilogy(epochs, data,   label=data_label,  color="#DD8452")
         axes[0].semilogy(epochs, smooth, label="smooth", color="#55A868", linestyle=":")
         if has_val:
             val_y = [v if v is not None else float("nan") for v in val_mse]

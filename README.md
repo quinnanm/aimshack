@@ -186,6 +186,8 @@ All tunable constants live in [`config.py`](config.py). Change a value there and
 | Constant | Default | Description |
 |---|---|---|
 | `DEFAULT_MODEL` | `"unet_attn"` | Network architecture used when `--model` is not specified |
+| `DEFAULT_LOSS` | `"huber"` | Training data loss: `"mse"` or `"huber"`. Huber beats MSE by 65% on val_mse (sweep result). Validation always uses MSE regardless, so runs are comparable. |
+| `HUBER_DELTA` | `0.02` | Huber threshold in normalised depth units (~1.6 m at depth_max≈80 m). Below delta: L2 behaviour. Above: L1 (linear). Sweep result: 0.02 best across [0.02, 0.05, 0.1, 0.2, 0.5]. |
 | `DEFAULT_EPOCHS` | `500` | Training epochs |
 | `DEFAULT_LR` | `1e-3` | Adam learning rate |
 | `DEFAULT_LAMBDA_SMOOTH` | `0.001` | Total-variation smoothness loss weight. Sweep result: 0.01→0.001; heavy smoothing prevents fitting sharp depth edges between objects. |
@@ -370,10 +372,28 @@ python network/train.py \
 # mask_ratio=0.3, lambda_smooth=0.001, max_interp_dist=5.0 are now config defaults
 ```
 
+**Loss function options:**
+```bash
+# Default: Huber (delta=0.02; sweep result — 65% lower val_mse than MSE)
+python network/train.py --processed_dir processed --data_dir data --model unet_attn --epochs 500
+
+# Explicit Huber with custom delta (~1.6 m abs at depth_max≈80 m)
+python network/train.py --processed_dir processed --data_dir data --model unet_attn --epochs 500 \
+    --loss huber --huber_delta 0.02
+
+# MSE baseline (L2 on held-out cells)
+python network/train.py --processed_dir processed --data_dir data --model unet_attn --epochs 500 \
+    --loss mse
+```
+
+Validation always uses MSE regardless of `--loss`, so val_mse is comparable across runs.
+
 Key options:
 ```
 --model               simple_cnn | unet_small | unet_attn | unet_deep
---mask_ratio          0 = self-supervised; 0.5 = hold out 50% of radar cells (default: 0)
+--loss                huber (default) | mse — training data loss function
+--huber_delta         Huber threshold in normalised depth units (default: 0.02 ≈ 1.6 m)
+--mask_ratio          0 = self-supervised; 0.3 = hold out 30% as targets (default: 0.3)
 --supervise_kept      also compute radar loss on kept (input) cells, not just held-out
 --vision_mask_ratio   None = radar-only (default); 0.0 = vision as context; 0.3 = also
                       hold out 30% of in-FOV vision cells as targets (enables multimodal)
@@ -382,7 +402,8 @@ Key options:
 --epochs              training epochs (default: 500)
 --patience            early stopping: halt after N epochs without improvement; 0 = disabled (default: 50)
 --lr                  learning rate (default: 1e-3)
---lambda_smooth       smoothness regularisation weight (default: 0.01)
+--lambda_smooth       smoothness regularisation weight (default: 0.001)
+--max_interp_dist     max angular distance (°) from real return to accept predictions (default: 5.0)
 --outlier_max_dist    drop inferred points > N COLMAP units from reference; 0 = disabled (default: 3.0)
 --az_step             azimuth grid resolution in degrees (default: 1.0)
 --el_step             elevation grid resolution in degrees (default: 1.0)

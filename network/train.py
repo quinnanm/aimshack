@@ -38,9 +38,11 @@ Output:
 """
 
 import argparse
+import functools
 import json
 import numpy as np
 import torch
+import torch.nn.functional as F
 import torch.optim as optim
 from pathlib import Path
 from scipy.spatial import cKDTree
@@ -53,7 +55,8 @@ from config import (DEFAULT_MODEL, DEFAULT_EPOCHS, DEFAULT_LR, DEFAULT_LAMBDA_SM
                     DEFAULT_PRINT_EVERY, DEFAULT_SAVE_EVERY, AZ_STEP, EL_STEP,
                     DEFAULT_MASK_RATIO, DEFAULT_SUPERVISE_KEPT,
                     LAMBDA_RADAR, LAMBDA_VISION, OUTLIER_3D_MAX_DIST,
-                    EARLY_STOP_PATIENCE, MAX_INTERP_DIST)
+                    EARLY_STOP_PATIENCE, MAX_INTERP_DIST,
+                    DEFAULT_LOSS, HUBER_DELTA)
 from network.dataset  import DepthImageDataset
 from network.models   import get_model
 from network.evaluate import evaluate_prediction
@@ -64,10 +67,22 @@ from network.evaluate import evaluate_prediction
 # =============================================================================
 
 def masked_mse(pred, target, mask):
-    """MSE only on observed (masked) cells — the self-supervised signal."""
+    """MSE only on masked cells."""
     diff  = (pred - target) ** 2
     denom = mask.sum().clamp(min=1.0)
     return (diff * mask).sum() / denom
+
+
+def masked_huber(pred, target, mask, delta: float = 0.1):
+    """Huber loss only on masked cells — robust to depth outliers.
+
+    Behaves as MSE for |pred-target| < delta and as MAE (scaled) above it.
+    delta is in normalised depth units; at depth_max≈80 m, delta=0.1 ≈ 8 m.
+    Uses PyTorch's HuberLoss convention: 0.5*(x²/delta) below, |x|-0.5*delta above.
+    Validation always uses masked_mse regardless, so runs remain comparable.
+    """
+    per_elem = F.huber_loss(pred, target, reduction="none", delta=delta)
+    return (per_elem * mask).sum() / mask.sum().clamp(min=1.0)
 
 
 def smoothness_loss(pred):
@@ -298,8 +313,16 @@ def train(args):
             mode_str += f" + vision supervised (vision_mask_ratio={args.vision_mask_ratio})"
         else:
             mode_str += " + vision context (no vision loss)"
+    # Build training loss function (val_mse always uses masked_mse for comparability)
+    if args.loss == "huber":
+        loss_fn = functools.partial(masked_huber, delta=args.huber_delta)
+        loss_label = f"huber(δ={args.huber_delta})"
+    else:
+        loss_fn    = masked_mse
+        loss_label = "mse"
+
     print(f"\nTraining {args.model} (in_ch={in_ch}) for {args.epochs} epochs "
-          f"(lr={args.lr}, lambda_smooth={args.lambda_smooth}, {mode_str}) ...")
+          f"(lr={args.lr}, loss={loss_label}, lambda_smooth={args.lambda_smooth}, {mode_str}) ...")
 
     best_loss         = float("inf")
     loss_history      = []
@@ -327,15 +350,15 @@ def train(args):
         # In multimodal mode pred (B,1,H,W) is compared against radar target
         # (ch 0) and vision target (ch 1) using their respective loss masks.
         if multimodal:
-            loss_mse = (
-                args.lambda_radar  * masked_mse(pred, target_t[:, 0:1], train_mask[:, 0:1])
-              + args.lambda_vision * masked_mse(pred, target_t[:, 1:2], train_mask[:, 1:2])
+            loss_data = (
+                args.lambda_radar  * loss_fn(pred, target_t[:, 0:1], train_mask[:, 0:1])
+              + args.lambda_vision * loss_fn(pred, target_t[:, 1:2], train_mask[:, 1:2])
             )
         else:
-            loss_mse = masked_mse(pred, target_t, train_mask)
+            loss_data = loss_fn(pred, target_t, train_mask)
 
         loss_smooth = smoothness_loss(pred)
-        loss        = loss_mse + args.lambda_smooth * loss_smooth
+        loss        = loss_data + args.lambda_smooth * loss_smooth
 
         loss.backward()
         opt.step()
@@ -363,15 +386,17 @@ def train(args):
             val_str = f"  val_mse={val_mse:.6f}" if val_mse is not None else ""
             print(f"  epoch {epoch:>5d}/{args.epochs}  "
                   f"loss={loss.item():.6f}  "
-                  f"(mse={loss_mse.item():.6f}  "
+                  f"(data={loss_data.item():.6f}  "
                   f"smooth={loss_smooth.item():.6f})"
                   f"{val_str}  lr={sched.get_last_lr()[0]:.2e}")
 
         # Record loss every epoch; flushed to disk after the loop.
+        # "data" = training data loss (MSE or Huber); "val_mse" = always pure MSE
+        # so val_mse is comparable across runs with different loss functions.
         loss_history.append({
             "epoch":   epoch,
             "loss":    loss.item(),
-            "mse":     loss_mse.item(),
+            "data":    loss_data.item(),
             "smooth":  loss_smooth.item(),
             "val_mse": val_mse,
             "lr":      sched.get_last_lr()[0],
@@ -442,6 +467,13 @@ def main():
     parser.add_argument("--az_step",       type=float, default=AZ_STEP)
     parser.add_argument("--el_step",       type=float, default=EL_STEP)
     parser.add_argument("--lambda_smooth", type=float, default=DEFAULT_LAMBDA_SMOOTH)
+    parser.add_argument("--loss",          default=DEFAULT_LOSS, choices=["mse", "huber"],
+                        help=f"Training data loss function (default: {DEFAULT_LOSS}). "
+                             f"'huber' is robust to depth outlier returns. "
+                             f"Validation always uses MSE for comparability.")
+    parser.add_argument("--huber_delta",   type=float, default=HUBER_DELTA,
+                        help=f"Huber loss threshold in normalised depth units "
+                             f"(default: {HUBER_DELTA} ≈ 8 m at depth_max≈80 m)")
     parser.add_argument("--print_every",    type=int,   default=DEFAULT_PRINT_EVERY)
     parser.add_argument("--save_every",     type=int,   default=DEFAULT_SAVE_EVERY)
     parser.add_argument("--mask_ratio",        type=float, default=DEFAULT_MASK_RATIO,

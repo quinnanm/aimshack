@@ -22,6 +22,12 @@ MAX_INTERP_DIST = 5.0   # max angular distance (degrees) from a real radar retur
 # ── Training ──────────────────────────────────────────────────────────────────
 
 DEFAULT_MODEL          = "unet_attn"
+DEFAULT_LOSS           = "huber"  # training loss: "mse" or "huber"
+                                  # (sweep result: Huber beats MSE by 65% on val_mse)
+HUBER_DELTA            = 0.02     # Huber threshold in normalised depth units
+                                  # (~1.6 m absolute at depth_max ≈ 80 m); cells with
+                                  # |pred − target| > delta switch from L2 to L1
+                                  # (sweep result: delta=0.02 best across [0.02,0.05,0.1,0.2,0.5])
 DEFAULT_EPOCHS         = 500
 DEFAULT_LR             = 1e-3
 DEFAULT_LAMBDA_SMOOTH  = 0.001  # total-variation smoothness loss weight

@@ -26,6 +26,9 @@ DEFAULT_LR             = 1e-3
 DEFAULT_LAMBDA_SMOOTH  = 0.01   # total-variation smoothness loss weight
 DEFAULT_PRINT_EVERY    = 50     # print loss every N epochs
 DEFAULT_SAVE_EVERY     = 100    # save periodic checkpoint every N epochs
+EARLY_STOP_PATIENCE    = 50     # stop when the tracked metric (val_mse supervised; total
+                                 # loss self-supervised) fails to improve for this many
+                                 # epochs; 0 = disabled
 AUG_NOISE_STD          = 0.005  # std of Gaussian noise added to depth input during training
 DEFAULT_MASK_RATIO     = 0.0    # 0 = self-supervised; 0.5 = hold out 50 % as targets
 DEFAULT_SUPERVISE_KEPT = False   # if True, also compute loss on kept (input) cells
@@ -40,6 +43,26 @@ PRED_DEPTH_MIN         = 0.01   # minimum normalised depth accepted from network
 LAMBDA_RADAR  = 1.0   # loss weight for radar held-out cells
 LAMBDA_VISION = 0.5   # loss weight for in-FOV vision held-out cells (lower: vision
                       # is already denser, radar completion is the primary objective)
+OUTLIER_3D_MAX_DIST = 3.0  # COLMAP units (~metres); new predicted points farther than
+                            # this from the nearest reference point are discarded at
+                            # inference. Set to 0 to disable. Tune with visualize.py.
+
+# ── Vision densification (Depth Anything v2) ─────────────────────────────────
+# Requires: pip install transformers pillow
+# Run with: python network/densify_vision.py --images_dir <path/to/jpegs>
+
+DEPTH_MODEL_ID    = "depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf"
+                    # Metric-Outdoor model predicts absolute depth in metres for
+                    # driving-domain scenes; ~97 MB download on first run.
+                    # Swap to "...-Large-hf" for higher quality at ~1.3 GB.
+DEPTH_VOXEL_SIZE  = 0.10   # COLMAP units — voxel cell side length for per-image and
+                             # global deduplication (≈ 10 cm at scale ≈ 1.03)
+DEPTH_MAX_RANGE   = 80.0   # metres — depth model predictions beyond this are clipped
+                             # (handles sky, far background, model hallucinations)
+DEPTH_BORDER_PX   = 10     # pixels — ignore depth within this margin of image edges
+                             # (border pixels have systematic depth errors in most models)
+DEPTH_MIN_ANCHORS = 5      # minimum SfM anchor points visible in an image to fit the
+                             # scale; images with fewer anchors are skipped
 
 # ── Visualisation ─────────────────────────────────────────────────────────────
 

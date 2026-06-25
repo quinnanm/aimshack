@@ -38,10 +38,12 @@ Output:
 """
 
 import argparse
+import json
 import numpy as np
 import torch
 import torch.optim as optim
 from pathlib import Path
+from scipy.spatial import cKDTree
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -50,7 +52,8 @@ from export import export_colmap_model
 from config import (DEFAULT_MODEL, DEFAULT_EPOCHS, DEFAULT_LR, DEFAULT_LAMBDA_SMOOTH,
                     DEFAULT_PRINT_EVERY, DEFAULT_SAVE_EVERY, AZ_STEP, EL_STEP,
                     DEFAULT_MASK_RATIO, DEFAULT_SUPERVISE_KEPT,
-                    LAMBDA_RADAR, LAMBDA_VISION)
+                    LAMBDA_RADAR, LAMBDA_VISION, OUTLIER_3D_MAX_DIST,
+                    EARLY_STOP_PATIENCE)
 from network.dataset  import DepthImageDataset
 from network.models   import get_model
 from network.evaluate import evaluate_prediction
@@ -78,16 +81,21 @@ def smoothness_loss(pred):
 # Inference
 # =============================================================================
 
-def run_inference(model, dataset, inp_t, processed_dir, data_dir, out_dir, model_name):
+def run_inference(model, dataset, inp_t, processed_dir, data_dir, out_dir, model_name,
+                  outlier_max_dist: float = 0.0):
     """
     Run inference on a trained model and save outputs.
     Called both after training and in --inference_only mode.
+
+    outlier_max_dist : drop predicted points farther than this (COLMAP units)
+                       from the nearest point in merged_xyz. 0 = disabled.
     """
     model.eval()
     with torch.no_grad():
         pred_norm = model(inp_t).squeeze().cpu().numpy()   # (H, W)
 
     # Decode: new cells only, in radar sensor spherical frame
+    # In multimodal mode decode_prediction also accepts cells near vision returns.
     sph_new = dataset.decode_prediction(pred_norm)         # (M, 3) az,el,depth
 
     # Convert: sensor spherical -> sensor Cartesian -> COLMAP world frame
@@ -99,7 +107,20 @@ def run_inference(model, dataset, inp_t, processed_dir, data_dir, out_dir, model
 
     # Full output = original merged cloud + network-predicted new points
     merged_xyz = np.load(Path(processed_dir) / "merged_xyz.npy")
-    xyz_full   = np.vstack([merged_xyz, xyz_new])
+
+    # 3D outlier filter: drop predicted points far from any existing surface.
+    # These arise from cells where the network predicts a plausible-looking depth
+    # in spherical space but that depth places the point far from the real scene.
+    if outlier_max_dist > 0 and len(xyz_new) > 0:
+        nn_dists, _ = cKDTree(merged_xyz).query(xyz_new, k=1)
+        keep      = nn_dists <= outlier_max_dist
+        n_dropped = int((~keep).sum())
+        xyz_new   = xyz_new[keep]
+        if n_dropped:
+            print(f"  Outlier filter   : dropped {n_dropped:,} pts "
+                  f"(>{outlier_max_dist:.1f} COLMAP units from reference)")
+
+    xyz_full = np.vstack([merged_xyz, xyz_new])
 
     print(f"\n── Inference results ───────────────────────────────────")
     print(f"  Original merged points : {len(merged_xyz):,}")
@@ -256,7 +277,8 @@ def train(args):
         print("Inference only — skipping training")
         run_inference(model, dataset, inp_clean,
                       args.processed_dir, args.data_dir,
-                      args.out_dir, args.model)
+                      args.out_dir, args.model,
+                      outlier_max_dist=args.outlier_max_dist)
         return
 
     # ── Training loop ──────────────────────────────────────────────────────
@@ -278,7 +300,10 @@ def train(args):
     print(f"\nTraining {args.model} (in_ch={in_ch}) for {args.epochs} epochs "
           f"(lr={args.lr}, lambda_smooth={args.lambda_smooth}, {mode_str}) ...")
 
-    best_loss = float("inf")
+    best_loss         = float("inf")
+    loss_history      = []
+    epochs_no_improve = 0
+    best_label = "val_mse" if supervised else "loss"
 
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -341,26 +366,50 @@ def train(args):
                   f"smooth={loss_smooth.item():.6f})"
                   f"{val_str}  lr={sched.get_last_lr()[0]:.2e}")
 
+        # Record loss every epoch; flushed to disk after the loop.
+        loss_history.append({
+            "epoch":   epoch,
+            "loss":    loss.item(),
+            "mse":     loss_mse.item(),
+            "smooth":  loss_smooth.item(),
+            "val_mse": val_mse,
+            "lr":      sched.get_last_lr()[0],
+        })
+
         # Use val_mse for checkpoint selection in supervised mode — it reflects
         # generalisation to unseen cells, not just reconstruction of seen ones.
         ckpt_metric = val_mse if val_mse is not None else loss.item()
         if ckpt_metric < best_loss:
             best_loss = ckpt_metric
             torch.save(model.state_dict(), best_ckpt)
+            epochs_no_improve = 0
+        else:
+            epochs_no_improve += 1
 
         if epoch % args.save_every == 0:
             torch.save(model.state_dict(),
                        ckpt_dir / f"{args.model}_epoch{epoch:04d}.pt")
 
-    best_label = "val_mse" if supervised else "loss"
+        if args.patience > 0 and epochs_no_improve >= args.patience:
+            print(f"\nEarly stopping at epoch {epoch} "
+                  f"(no {best_label} improvement for {args.patience} epochs)")
+            break
+
     print(f"\nBest {best_label}: {best_loss:.6f}")
     print(f"Best checkpoint: {best_ckpt}")
+
+    # Save per-epoch loss history for plot_loss.py
+    history_path = Path(args.out_dir) / f"loss_history_{args.model}.json"
+    with open(history_path, "w") as f:
+        json.dump(loss_history, f)
+    print(f"Loss history  : {history_path}")
 
     # Reload best weights before inference
     model.load_state_dict(torch.load(best_ckpt, map_location=device))
     run_inference(model, dataset, inp_clean,
                   args.processed_dir, args.data_dir,
-                  args.out_dir, args.model)
+                  args.out_dir, args.model,
+                  outlier_max_dist=args.outlier_max_dist)
 
 
 # =============================================================================
@@ -408,6 +457,14 @@ def main():
                         help=f"Loss weight for radar cells in multimodal mode (default: {LAMBDA_RADAR})")
     parser.add_argument("--lambda_vision",     type=float, default=LAMBDA_VISION,
                         help=f"Loss weight for vision cells in multimodal mode (default: {LAMBDA_VISION})")
+    parser.add_argument("--outlier_max_dist",  type=float, default=OUTLIER_3D_MAX_DIST,
+                        help=f"Drop predicted points farther than this (COLMAP units ≈ metres) "
+                             f"from the nearest reference point. 0 = disabled. "
+                             f"(default: {OUTLIER_3D_MAX_DIST})")
+    parser.add_argument("--patience",          type=int,   default=EARLY_STOP_PATIENCE,
+                        help=f"Early stopping: halt after this many epochs without improvement "
+                             f"in val_mse (supervised) or total loss (self-supervised). "
+                             f"0 = disabled. (default: {EARLY_STOP_PATIENCE})")
     args = parser.parse_args()
     train(args)
 

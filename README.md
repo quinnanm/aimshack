@@ -11,12 +11,96 @@ Point cloud completion from sparse vision (SfM) and radar data.
 pip install torch numpy scipy plotly pycolmap
 ```
 
+`transformers` and `pillow` are required for vision densification with Depth Anything v2:
+```bash
+pip install transformers pillow
+```
+
 `plyfile` is optional — only needed if loading a dense MVS `.ply` file:
 ```bash
 pip install plyfile
 ```
 
 > **Apple Silicon:** `pycolmap` installs via the standard index. If you hit issues, the pipeline has a manual fallback reader that doesn't require it.
+
+---
+
+## Quick Start (Recommended Workflows)
+
+Two submission strategies, both starting from the same preprocessing step.
+
+### Option 1 — Radar supervised (unet_attn)
+
+Trains a U-Net with self-attention to interpolate between sparse radar returns in spherical space, then merges new points into the vision+radar baseline cloud.
+
+```bash
+# Preprocess (run once)
+python preprocess.py --data_dir data --out_dir processed
+
+# Train
+python network/train.py \
+    --processed_dir processed \
+    --data_dir data \
+    --out_dir processed \
+    --model unet_attn \
+    --mask_ratio 0.3 \
+    --epochs 500
+
+# Visualize
+python visualize.py \
+    --processed_dir processed \
+    --clouds vision radar \
+    --extra processed/generated_xyz.npy:Generated:blue
+
+# Evaluate (proxy metric — organiser GT is held out)
+python network/evaluate.py \
+    --pred processed/generated_full_xyz.npy \
+    --ref  processed/merged_xyz.npy
+
+# Submission → processed/submission/sparse/0/
+```
+
+### Option 2 — Dual model: radar supervised + Depth Anything vision
+
+Extends Option 1 by also densifying all 33 camera images with Depth Anything v2. The final submission merges radar-predicted new points with dense vision points.
+
+```bash
+# Preprocess (run once)
+python preprocess.py --data_dir data --out_dir processed
+
+# Train radar model
+python network/train.py \
+    --processed_dir processed \
+    --data_dir data \
+    --out_dir processed \
+    --model unet_attn \
+    --mask_ratio 0.3 \
+    --epochs 500
+
+# Install vision dependencies (one-time)
+pip install transformers pillow
+
+# Run Depth Anything densification and build dual submission
+python network/densify_vision.py \
+    --processed_dir processed \
+    --data_dir data \
+    --images_dir data/images \
+    --radar_xyz processed/generated_xyz.npy
+
+# Visualize dual output
+python visualize.py \
+    --processed_dir processed \
+    --clouds vision radar \
+    --extra processed/generated_xyz.npy:RadarNew:blue \
+    --extra processed/vision_dense_xyz.npy:VisionDense:green
+
+# Evaluate
+python network/evaluate.py \
+    --pred processed/dual_model_xyz.npy \
+    --ref  processed/merged_xyz.npy
+
+# Submission → processed/dual_submission/sparse/0/
+```
 
 ---
 
@@ -96,6 +180,17 @@ All tunable constants live in [`config.py`](config.py). Change a value there and
 | `ATTN_NUM_HEADS` | `8` | Multi-head attention heads in `unet_attn` bottleneck |
 | `DEFAULT_PRINT_EVERY` | `50` | Print loss every N epochs |
 | `DEFAULT_SAVE_EVERY` | `100` | Save periodic checkpoint every N epochs |
+| `EARLY_STOP_PATIENCE` | `50` | Stop if the tracked metric (val_mse supervised; total loss self-supervised) doesn't improve for this many epochs. 0 = disabled |
+
+**Vision densification**
+
+| Constant | Default | Description |
+|---|---|---|
+| `DEPTH_MODEL_ID` | `"depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf"` | HuggingFace model ID; ~97 MB download on first run. Swap to `-Large-hf` for higher quality |
+| `DEPTH_VOXEL_SIZE` | `0.10` | Voxel cell side length (COLMAP units ≈ 10 cm) for per-image and global deduplication |
+| `DEPTH_MAX_RANGE` | `80.0` | Clip depth predictions beyond this many metres (removes sky, far background) |
+| `DEPTH_BORDER_PX` | `10` | Ignore depth within this many pixels of image edges (border pixels have systematic errors) |
+| `DEPTH_MIN_ANCHORS` | `5` | Min SfM anchor points visible in an image to fit the depth scale; skip image if fewer |
 
 **Multimodal training**
 
@@ -103,6 +198,7 @@ All tunable constants live in [`config.py`](config.py). Change a value there and
 |---|---|---|
 | `LAMBDA_RADAR` | `1.0` | Loss weight applied to radar held-out cells in multimodal training |
 | `LAMBDA_VISION` | `0.5` | Loss weight applied to vision held-out cells in multimodal training (lower because vision is already denser and radar completion is the primary objective) |
+| `OUTLIER_3D_MAX_DIST` | `3.0` | Drop predicted points farther than this (COLMAP units ≈ metres) from the nearest reference point at inference. 0 = disabled |
 
 **Visualisation**
 
@@ -153,7 +249,13 @@ Four architectures, all sharing the same output interface `(B, 1, H, W)` with `S
 | `unet_deep` | Deeper U-Net, 4 levels, 64–1024 channels. More capacity, slower. | ~14M |
 
 ### `network/train.py`
-Two training strategies — see [Training Strategies](#training-strategies) for details. At inference, predicts depth for unobserved cells near real radar returns, then back-projects to 3D.
+Two training strategies — see [Training Strategies](#training-strategies) for details. At inference, predicts depth for unobserved cells near real radar returns, then back-projects to 3D. Writes `loss_history_<model>.json` after training for plotting.
+
+### `network/densify_vision.py`
+Dense vision point cloud generation using **Depth Anything v2**. For each of the 33 camera images: runs the depth model, fits an affine scale to SfM anchor points visible in that image (converting from model metres to COLMAP units), back-projects every valid pixel to 3D, and voxel-downsamples. After merging all per-image clouds and applying the same 3D outlier filter as the radar model, produces `vision_dense_xyz.npy`. Optionally combines with radar network predictions to build a dual-model submission. Requires `pip install transformers pillow`.
+
+### `network/plot_loss.py`
+Plots training curves (total loss, MSE, smoothness, val_mse) and learning rate on a log-scale interactive Plotly chart. Falls back to matplotlib if plotly is unavailable.
 
 ### `network/evaluate.py`
 Computes symmetric Chamfer Distance:
@@ -230,8 +332,10 @@ Key options:
 --lambda_radar        radar loss weight in multimodal mode (default: 1.0)
 --lambda_vision       vision loss weight in multimodal mode (default: 0.5)
 --epochs              training epochs (default: 500)
+--patience            early stopping: halt after N epochs without improvement; 0 = disabled (default: 50)
 --lr                  learning rate (default: 1e-3)
 --lambda_smooth       smoothness regularisation weight (default: 0.01)
+--outlier_max_dist    drop inferred points > N COLMAP units from reference; 0 = disabled (default: 3.0)
 --az_step             azimuth grid resolution in degrees (default: 1.0)
 --el_step             elevation grid resolution in degrees (default: 1.0)
 --save_every          save checkpoint every N epochs (default: 100)
@@ -239,9 +343,50 @@ Key options:
 
 Outputs saved to `processed/`:
 - `checkpoints/unet_attn_best.pt` — best weights during training
+- `loss_history_unet_attn.json` — per-epoch loss for `plot_loss.py`
 - `generated_xyz.npy` — new points predicted by network
 - `generated_full_xyz.npy` — original merged cloud + new points
 - `submission/sparse/0/` — COLMAP model ready for evaluation
+
+**Plot loss curves:**
+```bash
+python network/plot_loss.py processed/loss_history_unet_attn.json
+# or save to file:
+python network/plot_loss.py processed/loss_history_unet_attn.json --out loss.png
+```
+
+### Step 4b — Dense vision densification (optional, dual-model)
+
+Runs Depth Anything v2 on all 33 camera images to generate a dense point cloud, scale-aligned to COLMAP using the SfM points as anchors. Downloads the model (~97 MB) on first run.
+
+```bash
+# Vision densification only (adds dense vision cloud to baseline)
+pip install transformers pillow   # one-time
+python network/densify_vision.py \
+    --processed_dir processed \
+    --data_dir data \
+    --images_dir data/images       # or wherever your JPEGs are
+
+# Dual-model: combine with radar network predictions (run Step 4 first)
+python network/densify_vision.py \
+    --processed_dir processed \
+    --data_dir data \
+    --images_dir data/images \
+    --radar_xyz processed/generated_xyz.npy
+```
+
+Outputs saved to `processed/`:
+- `vision_dense_xyz.npy` — new dense vision points (after outlier filter)
+- `dual_model_xyz.npy` — baseline + radar new + vision dense
+- `dual_submission/sparse/0/` — COLMAP model for submission
+
+Key options:
+```
+--voxel_size      voxel cell size for deduplication in COLMAP units (default: 0.10 ≈ 10 cm)
+--max_depth       clip depth beyond this many metres (default: 80.0)
+--outlier_max_dist  drop points farther than this from reference (default: 3.0)
+--model_id        swap to Large model for higher quality (~340 MB)
+```
 
 ### Step 5 — Inference from checkpoint (no retraining)
 
@@ -478,6 +623,31 @@ python network/train.py \
 ```
 
 **Use when:** you want the network to exploit the denser vision geometry to better interpolate between sparse radar returns. Pair with `--model unet_attn` so the attention layer can integrate information across both modalities.
+
+---
+
+#### Dual model: radar supervised + Depth Anything vision densification
+
+The recommended submission strategy for maximum coverage. Two independent models are run separately and their outputs are merged — no joint training required.
+
+**Radar model (`network/train.py`):**  
+`unet_attn` with supervised hold-out masking in radar spherical space. Produces a few hundred new points near existing radar returns. See [Supervised hold-out masking](#supervised-hold-out-masking) above.
+
+**Vision model (`network/densify_vision.py`):**  
+For each of the 33 camera images, [Depth Anything v2 Metric-Outdoor](https://huggingface.co/depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf) predicts a dense per-pixel depth map. The model's approximate metres are converted to COLMAP units by fitting an affine scale (`d_colmap ≈ s × d_pred + bias`) to SfM 3D points visible in that image. The back-projected points are voxel-downsampled (default 10 cm) and filtered with the same 3D outlier filter as the radar model. After merging all 33 images and a final global voxel pass, this produces `vision_dense_xyz.npy`.
+
+**Why two separate models?**  
+The radar model works in radar spherical space (az/el/depth) where SfM vision points are geometrically incoherent. The vision model works in image space where radar returns are too sparse to be useful. The two estimation tasks have no overlap, so their outputs combine additively without interference.
+
+**Final combination:**
+```
+merged_xyz  (baseline: 16,906 vision + 430 radar)
+  + generated_xyz     (radar model new points)
+  + vision_dense_xyz  (Depth Anything new points)
+  = dual_model_xyz.npy  →  dual_submission/sparse/0/
+```
+
+**Use when:** you want the highest total point coverage and have the 33 camera JPEGs available. The depth model downloads automatically (~97 MB) on first run. Requires `pip install transformers pillow`.
 
 ---
 

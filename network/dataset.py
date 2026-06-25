@@ -242,6 +242,9 @@ class DepthImageDataset(Dataset):
         # merged in COLMAP frame at the output stage.
         self.vision_depth_norm  = None
         self.vision_mask_image  = None
+        # Initialise to infinity so the proximity check in decode_prediction is safe
+        # even when use_vision=False (all cells are "infinitely far" from vision obs).
+        self.dist_to_vision_obs = np.full((self.H, self.W), np.inf, dtype=np.float32)
 
         if self.use_vision:
             vision_xyz    = np.load(self.processed_dir / "vision_xyz.npy")   # (N, 3) COLMAP
@@ -282,6 +285,24 @@ class DepthImageDataset(Dataset):
             print(f"  Vision in radar FOV: {int(valid.sum()):,} pts → "
                   f"{n_v:,} occupied cells "
                   f"({100 * n_v / (self.H * self.W):.1f}%)")
+
+            # Precompute per-cell distance to nearest vision observation.
+            # Used at inference to expand predictions beyond radar-only proximity.
+            if n_v > 0:
+                vobs_ei, vobs_ai = np.where(vmask_img > 0)
+                vobs_pts  = np.column_stack([vobs_ai * az_step, vobs_ei * el_step])
+                all_ei_v, all_ai_v = np.mgrid[0:self.H, 0:self.W]
+                all_pts_v = np.column_stack([all_ai_v.ravel() * az_step,
+                                              all_ei_v.ravel() * el_step])
+                vdists, _ = cKDTree(vobs_pts).query(all_pts_v, k=1)
+                self.dist_to_vision_obs = vdists.reshape(self.H, self.W).astype(np.float32)
+
+                n_total = int(
+                    ((self.mask_image == 0) & (vmask_img == 0) &
+                     ((self.dist_to_obs   <= max_interp_dist) |
+                      (self.dist_to_vision_obs <= max_interp_dist))).sum()
+                )
+                print(f"  Predictable with vision proximity: {n_total:,} cells")
 
     # -------------------------------------------------------------------------
 
@@ -403,10 +424,19 @@ class DepthImageDataset(Dataset):
         # Clip to observed depth range — reject out-of-range extrapolations
         pred_depth = np.clip(pred_depth, self.depth_min, self.depth_max)
 
-        # Only unobserved cells within max_interp_dist of a real return
-        proximity_mask = self.dist_to_obs <= self.max_interp_dist
+        # In multimodal mode expand proximity to include vision observations so the
+        # network can fill gaps between vision cells too. Cells already occupied by
+        # either sensor are excluded to avoid adding near-duplicate points.
+        if self.use_vision:
+            proximity_mask = ((self.dist_to_obs        <= self.max_interp_dist) |
+                              (self.dist_to_vision_obs <= self.max_interp_dist))
+            not_observed   = (self.mask_image == 0) & (self.vision_mask_image == 0)
+        else:
+            proximity_mask = self.dist_to_obs <= self.max_interp_dist
+            not_observed   = self.mask_image == 0
+
         new_mask = (
-            (self.mask_image == 0) &
+            not_observed &
             (pred_depth > PRED_DEPTH_MIN) &
             proximity_mask
         )

@@ -15,22 +15,26 @@ RCS_CLUTTER_THRESHOLD = -35.0     # dBsm; returns below this are likely clutter
 
 AZ_STEP         = 1.0   # azimuth grid resolution (degrees)
 EL_STEP         = 1.0   # elevation grid resolution (degrees)
-MAX_INTERP_DIST = 3.0   # max angular distance (degrees) from a real radar return
+MAX_INTERP_DIST = 5.0   # max angular distance (degrees) from a real radar return
                         # within which network predictions are accepted at inference
+                        # (sweep result: 3.0→5.0 adds ~480 pts at minimal quality cost)
 
 # ── Training ──────────────────────────────────────────────────────────────────
 
 DEFAULT_MODEL          = "unet_attn"
 DEFAULT_EPOCHS         = 500
 DEFAULT_LR             = 1e-3
-DEFAULT_LAMBDA_SMOOTH  = 0.01   # total-variation smoothness loss weight
+DEFAULT_LAMBDA_SMOOTH  = 0.001  # total-variation smoothness loss weight
+                                # (sweep result: 0.01→0.001; heavy smoothing hurts
+                                #  fitting of sharp depth edges between objects)
 DEFAULT_PRINT_EVERY    = 50     # print loss every N epochs
 DEFAULT_SAVE_EVERY     = 100    # save periodic checkpoint every N epochs
 EARLY_STOP_PATIENCE    = 50     # stop when the tracked metric (val_mse supervised; total
                                  # loss self-supervised) fails to improve for this many
                                  # epochs; 0 = disabled
 AUG_NOISE_STD          = 0.005  # std of Gaussian noise added to depth input during training
-DEFAULT_MASK_RATIO     = 0.0    # 0 = self-supervised; 0.5 = hold out 50 % as targets
+DEFAULT_MASK_RATIO     = 0.3    # fraction of observed cells held out as supervised targets
+                                # (sweep result: 0.3 is best; 0 = self-supervised)
 DEFAULT_SUPERVISE_KEPT = False   # if True, also compute loss on kept (input) cells
 ATTN_NUM_HEADS         = 8      # multi-head attention heads in unet_attn bottleneck
 PRED_DEPTH_MIN         = 0.01   # minimum normalised depth accepted from network output

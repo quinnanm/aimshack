@@ -53,7 +53,7 @@ from config import (DEFAULT_MODEL, DEFAULT_EPOCHS, DEFAULT_LR, DEFAULT_LAMBDA_SM
                     DEFAULT_PRINT_EVERY, DEFAULT_SAVE_EVERY, AZ_STEP, EL_STEP,
                     DEFAULT_MASK_RATIO, DEFAULT_SUPERVISE_KEPT,
                     LAMBDA_RADAR, LAMBDA_VISION, OUTLIER_3D_MAX_DIST,
-                    EARLY_STOP_PATIENCE)
+                    EARLY_STOP_PATIENCE, MAX_INTERP_DIST)
 from network.dataset  import DepthImageDataset
 from network.models   import get_model
 from network.evaluate import evaluate_prediction
@@ -170,6 +170,7 @@ def train(args):
         az_step           = args.az_step,
         el_step           = args.el_step,
         augment           = True,
+        max_interp_dist   = args.max_interp_dist,
         mask_ratio        = args.mask_ratio,
         supervise_kept    = args.supervise_kept,
         vision_mask_ratio = args.vision_mask_ratio,
@@ -457,6 +458,10 @@ def main():
                         help=f"Loss weight for radar cells in multimodal mode (default: {LAMBDA_RADAR})")
     parser.add_argument("--lambda_vision",     type=float, default=LAMBDA_VISION,
                         help=f"Loss weight for vision cells in multimodal mode (default: {LAMBDA_VISION})")
+    parser.add_argument("--max_interp_dist",   type=float, default=MAX_INTERP_DIST,
+                        help=f"Max angular distance (degrees) from a real radar return "
+                             f"within which network predictions are accepted at inference. "
+                             f"(default: {MAX_INTERP_DIST})")
     parser.add_argument("--outlier_max_dist",  type=float, default=OUTLIER_3D_MAX_DIST,
                         help=f"Drop predicted points farther than this (COLMAP units ≈ metres) "
                              f"from the nearest reference point. 0 = disabled. "

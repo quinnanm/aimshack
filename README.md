@@ -49,13 +49,12 @@ Trains a U-Net with self-attention to interpolate between sparse radar returns i
 # Preprocess (run once)
 python preprocess.py --data_dir data --out_dir processed
 
-# Train
+# Train  (mask_ratio=0.3, lambda_smooth=0.001, max_interp_dist=5.0 are now defaults)
 python network/train.py \
     --processed_dir processed \
     --data_dir data \
     --out_dir processed \
     --model unet_attn \
-    --mask_ratio 0.3 \
     --epochs 500
 
 # Visualize
@@ -80,13 +79,12 @@ Extends Option 1 by also densifying all 33 camera images with Depth Anything v2.
 # Preprocess (run once)
 python preprocess.py --data_dir data --out_dir processed
 
-# Train radar model
+# Train radar model  (sweep-tuned defaults apply automatically)
 python network/train.py \
     --processed_dir processed \
     --data_dir data \
     --out_dir processed \
     --model unet_attn \
-    --mask_ratio 0.3 \
     --epochs 500
 
 # Extract camera images (one-time)
@@ -181,7 +179,7 @@ All tunable constants live in [`config.py`](config.py). Change a value there and
 |---|---|---|
 | `AZ_STEP` | `1.0` | Azimuth grid resolution (degrees) |
 | `EL_STEP` | `1.0` | Elevation grid resolution (degrees) |
-| `MAX_INTERP_DIST` | `3.0` | Max angular distance (°) from a real return within which network predictions are accepted at inference |
+| `MAX_INTERP_DIST` | `5.0` | Max angular distance (°) from a real return within which network predictions are accepted at inference. Sweep result: 3°→5° adds ~480 pts at minimal quality cost. |
 
 **Training**
 
@@ -190,8 +188,8 @@ All tunable constants live in [`config.py`](config.py). Change a value there and
 | `DEFAULT_MODEL` | `"unet_attn"` | Network architecture used when `--model` is not specified |
 | `DEFAULT_EPOCHS` | `500` | Training epochs |
 | `DEFAULT_LR` | `1e-3` | Adam learning rate |
-| `DEFAULT_LAMBDA_SMOOTH` | `0.01` | Total-variation smoothness loss weight |
-| `DEFAULT_MASK_RATIO` | `0.0` | Fraction of observed cells held out as supervised targets (0 = self-supervised) |
+| `DEFAULT_LAMBDA_SMOOTH` | `0.001` | Total-variation smoothness loss weight. Sweep result: 0.01→0.001; heavy smoothing prevents fitting sharp depth edges between objects. |
+| `DEFAULT_MASK_RATIO` | `0.3` | Fraction of observed cells held out as supervised targets (sweep result: 0.3 best; 0 = self-supervised) |
 | `DEFAULT_SUPERVISE_KEPT` | `False` | Also compute loss on kept (input) cells when masking |
 | `AUG_NOISE_STD` | `0.005` | Std of Gaussian depth noise added to input during training |
 | `PRED_DEPTH_MIN` | `0.01` | Minimum normalised predicted depth accepted at inference (rejects near-zero outputs) |
@@ -275,6 +273,38 @@ Dense vision point cloud generation using **Depth Anything v2**. For each of the
 ### `network/plot_loss.py`
 Plots training curves (total loss, MSE, smoothness, val_mse) and learning rate on a log-scale interactive Plotly chart. Falls back to matplotlib if plotly is unavailable.
 
+### `network/sweep.py`
+Hyperparameter sweep for the supervised radar model. Runs two phases:
+1. **Training sweep** — grid over `mask_ratio` × `lambda_smooth`; selects the best configuration by validation MSE on held-out cells.
+2. **Inference sweep** — runs inference-only with the best checkpoint across a range of `max_interp_dist` values, reporting generated point count at each radius (the quality/quantity tradeoff).
+
+Results saved to `processed/sweep_results.json`. Checkpoints from each run are preserved as `processed/checkpoints/sweep_mr{mask_ratio}_ls{lambda_smooth}.pt`.
+
+```bash
+python network/sweep.py --processed_dir processed --data_dir data
+```
+
+### `network/plot_spherical.py`
+Visualises the radar cloud in 2D spherical (azimuth × elevation) space, coloured by range. With `--generated_xyz`, adds a second panel showing the network-predicted new points back-projected into sensor frame alongside the 430-point baseline, so you can see where the U-Net is filling in. Falls back to matplotlib if plotly is unavailable.
+
+```bash
+# Baseline only
+python network/plot_spherical.py --processed_dir processed --data_dir data
+
+# Baseline + predictions (two-panel)
+python network/plot_spherical.py \
+    --processed_dir processed \
+    --data_dir data \
+    --generated_xyz processed/generated_xyz.npy
+
+# Save to file
+python network/plot_spherical.py \
+    --processed_dir processed \
+    --data_dir data \
+    --generated_xyz processed/generated_xyz.npy \
+    --out spherical.png
+```
+
 ### `network/evaluate.py`
 Computes symmetric Chamfer Distance:
 ```
@@ -329,15 +359,15 @@ python network/train.py \
     --epochs 500
 ```
 
-**Supervised hold-out masking (recommended — see [Training Strategies](#training-strategies)):**
+**Supervised hold-out masking (recommended — sweep-tuned defaults, see [Training Strategies](#training-strategies)):**
 ```bash
 python network/train.py \
     --processed_dir processed \
     --data_dir data \
     --out_dir processed \
     --model unet_attn \
-    --mask_ratio 0.3 \
     --epochs 500
+# mask_ratio=0.3, lambda_smooth=0.001, max_interp_dist=5.0 are now config defaults
 ```
 
 Key options:
@@ -605,7 +635,7 @@ Because the split is re-randomised every epoch, the network sees all observed ce
 
 Add `--supervise_kept` to also compute loss on the kept (input) cells — this increases gradient signal per step at the cost of a slightly noisier training objective.
 
-**Use when:** you want the best generalisation to unobserved cells. **This is the primary recommended approach**, paired with `--model unet_attn` and `--mask_ratio 0.3`.
+**Use when:** you want the best generalisation to unobserved cells. **This is the primary recommended approach**, paired with `--model unet_attn`. Sweep results: `mask_ratio=0.3` (best val_mse=0.00106), `lambda_smooth=0.001` (10× lower than previous default — heavy smoothing prevents fitting sharp depth edges), `MAX_INTERP_DIST=5.0` (adds ~480 pts vs 3.0° at minimal quality cost). All three are now `config.py` defaults.
 
 ---
 
